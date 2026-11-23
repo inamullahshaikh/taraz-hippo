@@ -54,6 +54,8 @@ def test_discovery_and_no_token(client):
     r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert r.status_code == 401 and "resource_metadata=" in r.headers["www-authenticate"]
     assert client.post("/oauth/register", json={"redirect_uris": ["http://evil.example/cb"]}).status_code == 400
+    hub = ["https://buzz.taraztechnologies.com/hub/connect/callback"]
+    assert client.post("/oauth/register", json={"redirect_uris": hub}).status_code == 201
 
 
 def test_admin_connector_reads_writes_and_runs_sql(client):

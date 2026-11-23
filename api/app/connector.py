@@ -63,21 +63,23 @@ def authorization_server():
 
 # Registration, consent, tokens ---------------------------------------------------------
 
-# Codes only ever go back to Claude: claude.ai's connector callback, or a Claude app on the person's own computer.
+# Codes only ever go back to Claude (claude.ai's connector callback, or a Claude app on the person's own computer)
+# or to Taraz's Buzz app hub, through which Buzz agents use Hippo.
 # Any other https address could be a stranger's site collecting a code from a tricked "Allow".
-CLAUDE_CALLBACKS = ("https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback")
+CALLBACKS = ("https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback",
+             "https://buzz.taraztechnologies.com/hub/connect/callback")
 
 
 def good_redirect(uri):
     p = urlparse(uri or "")
-    return uri in CLAUDE_CALLBACKS or (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1"))
+    return uri in CALLBACKS or (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1"))
 
 
 @router.post("/oauth/register", status_code=201)
 def register(body: dict = Body(...)):
     uris = body.get("redirect_uris") or []
     if not uris or not all(isinstance(u, str) and good_redirect(u) for u in uris):
-        return oauth_error("invalid_redirect_uri", "redirect_uris must be Claude's connector callback")
+        return oauth_error("invalid_redirect_uri", "redirect_uris must be Claude's connector callback or the Buzz app hub's")
     name = str(body.get("client_name") or urlparse(uris[0]).hostname)[:80]
     client_id = SIGN.dumps({"r": uris, "n": name}, salt="client")
     return {"client_id": client_id, "client_id_issued_at": int(time.time()), "client_name": name, "redirect_uris": uris,
@@ -167,7 +169,7 @@ form{{display:flex;gap:8px}}button{{flex:1;padding:10px;border-radius:10px;borde
 button[value=allow]{{background:#0B6B66;color:#fff;border-color:#0B6B66}}button:focus-visible{{outline:2px solid #A85B0C;outline-offset:2px}}
 </style></head><body><main><h1>BOMTree</h1>
 <p><b>{app}</b> ({host}) wants to read and change BOMTree and Hippo as <b>{who}</b>.</p>
-<p class="m">It gets the same rights you have there. Allow only if you started this from claude.ai.</p>
+<p class="m">It gets the same rights you have there. Allow only if you started this yourself, from claude.ai or Buzz.</p>
 <form method="post">{hidden}<button name="decision" value="deny">Deny</button><button name="decision" value="allow">Allow</button></form>
 </main></body></html>"""
 
