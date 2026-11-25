@@ -69,14 +69,14 @@ def test_admin_connector_reads_writes_and_runs_sql(client):
     items = tool(client, t, "get_values", spreadsheetId=S.INDEX_SHEET_ID, range="'Items'!A1:C2")["structuredContent"]
     assert items["values"][0] == ["Item", "Prefix", "Family"]
     r = tool(client, t, "append_values", spreadsheetId=S.INDEX_SHEET_ID, range="'Log'!A1",
-             values=[["", "Claude", "Note", "USM-3IV", "from the connector"]])
+             values=[["", "Claude", "Note", "USM-3IV", "from the connector"]], agent="Blue")
     assert not r.get("isError"), r
     q = tool(client, t, "query", sql="SELECT count(*) FROM bomtree.items")["structuredContent"]
     assert q["columns"] == ["count"] and q["rows"][0][0] >= 3
     assert tool(client, t, "query", sql="select 1; delete from bomtree.bom_lines")["isError"]
     assert tool(client, t, "query", sql="delete from bomtree.bom_lines")["isError"]
     assert tool(client, t, "query", sql="COMMIT")["isError"]
-    r = tool(client, t, "run_sql", sql="SELECT bomtree.add_user('mcp@partner.org', 'Via connector', 'viewer')")
+    r = tool(client, t, "run_sql", sql="SELECT bomtree.add_user('mcp@partner.org', 'Via connector', 'viewer')", agent="Blue")
     assert not r.get("isError"), r
     refreshed = client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
                                                    "client_id": client_id}).json()
@@ -88,8 +88,9 @@ def test_viewer_connector_reads_only_and_switched_off_users_lose_it(client):
     t = tok["access_token"]
     assert tool(client, t, "get_values", spreadsheetId=S.INDEX_SHEET_ID, range="'Items'!A1:A1")["structuredContent"]["values"] == [["Item"]]
     assert tool(client, t, "query", sql="SELECT 1")["isError"]
-    assert tool(client, t, "run_sql", sql="SELECT 1")["isError"]
-    assert tool(client, t, "update_values", spreadsheetId="sheet-usm", range="'BOMs'!F2", values=[["Archived"]])["isError"]
+    assert tool(client, t, "run_sql", sql="SELECT 1", agent="Blue")["isError"]
+    r = tool(client, t, "update_values", spreadsheetId="sheet-usm", range="'BOMs'!F2", values=[["Archived"]], agent="Blue")
+    assert r["isError"] and "can't change" in r["content"][0]["text"]
     with psycopg.connect(TEST_URL, autocommit=True) as c:
         c.execute("UPDATE hippo.users SET active = false WHERE email = 'guest@partner.org'")
     try:
@@ -98,3 +99,25 @@ def test_viewer_connector_reads_only_and_switched_off_users_lose_it(client):
     finally:
         with psycopg.connect(TEST_URL, autocommit=True) as c:
             c.execute("UPDATE hippo.users SET active = true WHERE email = 'guest@partner.org'")
+
+
+def test_every_change_names_its_agent_and_only_writers_change_bomtree(client):
+    """Agents share sign-ins, so a change says which agent made it; hippo.writers keeps BOMTree to a few of them."""
+    t = sign_in_connector(client, "admin@taraz.tech")[0]["access_token"]
+    tools = {x["name"]: x for x in rpc(client, t, "tools/list")["tools"]}
+    assert all("agent" in tools[n]["inputSchema"]["required"] for n in ("update_values", "append_values", "run_sql"))
+    note = dict(spreadsheetId=S.INDEX_SHEET_ID, range="'Log'!A1", values=[["", "Flow", "Note", "USM-3IV", "agent test"]])
+
+    r = tool(client, t, "append_values", **note)                                       # no agent: nothing saved
+    assert r["isError"] and "Say who is making the change" in r["content"][0]["text"]
+    r = tool(client, t, "append_values", **note, agent="Flow")                         # not a BOMTree writer
+    assert r["isError"] and "Flow may not change bomtree.audit_log" in r["content"][0]["text"]
+    assert tool(client, t, "run_sql", sql="UPDATE bomtree.items SET notes = 'x' WHERE code = 'USM-3IV'",
+                agent="Flow")["isError"]
+    assert not tool(client, t, "run_sql", sql="SELECT count(*) FROM bomtree.items", agent="Flow").get("isError")   # reads stay open
+
+    r = tool(client, t, "append_values", **note, agent=" blue ")                       # names match without regard to case
+    assert not r.get("isError"), r
+    with psycopg.connect(TEST_URL) as c:
+        assert c.execute("SELECT agent FROM bomtree.audit_log WHERE detail = 'agent test'").fetchall() == [("blue",)]
+        assert c.execute("SELECT count(*) FROM bomtree.audit_log WHERE agent = 'Flow'").fetchone() == (0,)

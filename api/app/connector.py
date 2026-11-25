@@ -178,9 +178,13 @@ button[value=allow]{{background:#0B6B66;color:#fff;border-color:#0B6B66}}button:
 
 RANGE_ARGS = {"spreadsheetId": {"type": "string", "description": "Sheet id: the Index, a family's sheet, or Blueprints (see list_tabs)"},
               "range": {"type": "string", "description": "A1 range with the tab name, e.g. 'Items'!A:L or 'Lines'!A1:F20"}}
+AGENT = {"agent": {"type": "string", "description": "Who is making the change: your agent name (Blue, Flow ...), or "
+                                                  "'BOMTree page' for the BOMTree page. It is saved with the change. "
+                                                  "Only the agents in hippo.writers may change BOMTree."}}
 WRITE_ARGS = {**RANGE_ARGS, "values": {"type": "array", "items": {"type": "array"}, "description": "Rows of cell values"},
               "base": {"type": "array", "items": {"type": "array"},
-                       "description": "Optional: the tab's data rows the change was made on. Rows that changed since are not overwritten; they come back as conflicts."}}
+                       "description": "Optional: the tab's data rows the change was made on. Rows that changed since are not overwritten; they come back as conflicts."},
+              **AGENT}
 TOOLS = [
     {"name": "list_tabs", "description": "Lists BOMTree's sheets and tabs: the Index sheet, each family's sheet id, and Blueprints. "
                                          "Use these ids with get_values, update_values and append_values.",
@@ -191,9 +195,9 @@ TOOLS = [
     {"name": "update_values", "description": "Writes values into a range of a tab, like Google Sheets, and saves the change in the "
                                              "BOMTree database: items by Item, BOMs by BOM, Lines by BOM (a changed BOM becomes a new "
                                              "released version; history is kept), other tabs whole. To change one cell, write just that cell.",
-     "inputSchema": {"type": "object", "properties": WRITE_ARGS, "required": ["spreadsheetId", "range", "values"]}},
+     "inputSchema": {"type": "object", "properties": WRITE_ARGS, "required": ["spreadsheetId", "range", "values", "agent"]}},
     {"name": "append_values", "description": "Adds rows at the end of a tab (new items, BOMs, lines, log entries ...).",
-     "inputSchema": {"type": "object", "properties": WRITE_ARGS, "required": ["spreadsheetId", "range", "values"]}},
+     "inputSchema": {"type": "object", "properties": WRITE_ARGS, "required": ["spreadsheetId", "range", "values", "agent"]}},
     {"name": "query", "description": "Runs one read-only SQL query on the BOMTree database (schema bomtree: items, boms, bom_versions, "
                                      "bom_lines, parts, families, audit_log ...; views v_current_lines, v_where_used). At most 500 rows. "
                                      "For people who may read drafts in every family.",
@@ -202,8 +206,9 @@ TOOLS = [
                                        "database's own functions (create_item, start_draft, save_draft_lines, release_direct, "
                                        "grant_role ...). People are added in the People page (/admin). To change table "
                                        "structure, use the Hippo connector.",
-     "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]}},
+     "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}, **AGENT}, "required": ["sql", "agent"]}},
 ]
+WRITES = {"update_values", "append_values", "run_sql"}
 
 
 def bearer_user(authorization, resource=""):
@@ -222,7 +227,9 @@ def mcp_get():
 
 
 INFO = {"name": "BOMTree", "instructions": "BOMTree's BOMs, items and parts, in the shape of the Google Sheets they came from. "
-                                           "Start with list_tabs, then get_values."}
+                                           "Start with list_tabs, then get_values. Every change names the agent making it "
+                                           "(agent). Only the agents listed in hippo.writers change BOMTree here; the others "
+                                           "read, and ask one of them for changes."}
 
 
 @router.post("/mcp")
@@ -267,7 +274,19 @@ def call(uid, name, args):
         conn.execute("SELECT begin_action(%s, 'App')", (uid,))
         if name not in TOOL_FN:
             raise HTTPException(404, f"Unknown tool {name}")
+        if name in WRITES:
+            conn.execute("SELECT set_config('hippo.agent', %s, true)", (agent_of(args),))
         return TOOL_FN[name](Ctx(conn, user), args)
+
+
+def agent_of(args):
+    """Several agents may share one sign-in, so every change names its agent: it goes in the history, and
+    hippo.writers (file 7) decides which agents may change which schema."""
+    agent = str(args.get("agent") or "").strip()[:80]
+    if not agent:
+        raise HTTPException(422, "Say who is making the change: give agent, your agent name (e.g. Blue), "
+                                 "or 'BOMTree page' from the page")
+    return agent
 
 
 def tool_result(run, name, args):

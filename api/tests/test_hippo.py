@@ -65,7 +65,7 @@ def test_levels_preview_confirm_and_log(client):
 
     # admin changes structure: a new schema, a table with a rule, a function (with ; inside), an index on BOMTree
     def admin_sql(sql, **kw):
-        r = tool(client, admin, "run_sql", sql=sql, reason="costs come to Hippo", confirm=True, **kw)
+        r = tool(client, admin, "run_sql", sql=sql, reason="costs come to Hippo", confirm=True, agent="Claude", **kw)
         assert not r.get("isError"), r
         return r["structuredContent"]
     admin_sql("CREATE SCHEMA costs", books_note="Books/Hippo Database.md")
@@ -80,33 +80,73 @@ def test_levels_preview_confirm_and_log(client):
 
     # write changes rows (in tables an admin made later too): preview first, then confirm
     ins = "INSERT INTO costs.part_cost VALUES ('P000001', 0.25)"
-    p = tool(client, writer, "run_sql", sql=ins, reason="DigiKey price")["structuredContent"]
+    p = tool(client, writer, "run_sql", sql=ins, reason="DigiKey price", agent="Flow")["structuredContent"]   # costs: open to all
     assert p["saved"] is False and p["status"] == "INSERT 0 1" and one("SELECT count(*) FROM costs.part_cost") == (0,)
-    s = tool(client, writer, "run_sql", sql=ins, reason="DigiKey price", confirm=True)["structuredContent"]
+    s = tool(client, writer, "run_sql", sql=ins, reason="DigiKey price", confirm=True, agent="Flow")["structuredContent"]
     assert s["saved"] is True and one("SELECT usd FROM costs.part_cost")[0] == 0.25
-    assert one("SELECT who, command, reason FROM hippo.change_log ORDER BY id DESC LIMIT 1") == (
-        "writer@taraz.tech", "INSERT 0 1", "DigiKey price")
+    assert one("SELECT who, command, reason, agent FROM hippo.change_log ORDER BY id DESC LIMIT 1") == (
+        "writer@taraz.tech", "INSERT 0 1", "DigiKey price", "Flow")
     assert tool(client, reader, "query", sql="SELECT costs.total()")["structuredContent"]["rows"] == [["0.25"]]
     # BOMTree's own audit log names the person
     tool(client, writer, "run_sql", sql="UPDATE bomtree.families SET notes = 'via Hippo' WHERE code = 'USM'", reason="r",
-         confirm=True)
-    assert one("SELECT u.email FROM bomtree.audit_log a JOIN hippo.users u ON u.id = a.user_id "
-               "WHERE a.entity_type = 'families' ORDER BY a.id DESC LIMIT 1") == ("writer@taraz.tech",)
+         confirm=True, agent="Blue")
+    assert one("SELECT u.email, a.agent FROM bomtree.audit_log a JOIN hippo.users u ON u.id = a.user_id "
+               "WHERE a.entity_type = 'families' ORDER BY a.id DESC LIMIT 1") == ("writer@taraz.tech", "Blue")
 
     # write may not change structure, people, rights or the log; nobody may end the transaction or skip the reason
     for bad in ("ALTER TABLE costs.part_cost ADD COLUMN note text", "UPDATE hippo.access SET level = 'admin'",
                 "DELETE FROM bomtree.user_roles", "DELETE FROM hippo.change_log", "COMMIT",
                 "INSERT INTO hippo.change_log (who, db_login, command, statement) VALUES ('x', 'postgres', 'x', 'x')"):
-        assert tool(client, writer, "run_sql", sql=bad, reason="r", confirm=True)["isError"], bad
+        assert tool(client, writer, "run_sql", sql=bad, reason="r", confirm=True, agent="Blue")["isError"], bad
     assert tool(client, writer, "run_sql", sql="SELECT 1", reason=" ")["isError"]
     # admins can't touch the log either
     for bad in ("DELETE FROM hippo.change_log", "DROP TABLE hippo.change_log", "DROP EVENT TRIGGER hippo_log_ddl"):
-        assert tool(client, admin, "run_sql", sql=bad, reason="r", confirm=True)["isError"], bad
+        assert tool(client, admin, "run_sql", sql=bad, reason="r", confirm=True, agent="Blue")["isError"], bad
 
     # structure changed outside the connector is logged too
     with psycopg.connect(TEST_URL, autocommit=True) as c:
         c.execute("CREATE TABLE costs.scratch (a int)")
     assert one("SELECT who, objects FROM hippo.change_log ORDER BY id DESC LIMIT 1") == ("postgres", "costs.scratch")
+
+
+def test_writers_keep_a_schema_to_its_agents(client):
+    admin, writer = token(client, "admin@taraz.tech"), token(client, "writer@taraz.tech")
+
+    def run(tok, sql, agent, **kw):
+        return tool(client, tok, "run_sql", sql=sql, reason="plans test", confirm=True, agent=agent, **kw)
+
+    for sql in ("CREATE SCHEMA plans", "CREATE TABLE plans.runs (id int PRIMARY KEY, note text)",
+                "SELECT hippo.guard_schema('plans')", "INSERT INTO hippo.writers VALUES ('plans', 'Blue')"):
+        r = run(admin, sql, "Claude")
+        assert not r.get("isError"), (sql, r)
+    assert one("SELECT count(*) FROM pg_trigger WHERE tgrelid = 'plans.runs'::regclass AND tgname = 'hippo_writers'") == (1,)
+
+    r = run(writer, "INSERT INTO plans.runs VALUES (1, 'x')", "Flow")
+    assert r["isError"] and r["content"][0]["text"].startswith("Flow may not change plans.runs: only Blue change")
+    assert tool(client, writer, "run_sql", sql="INSERT INTO plans.runs VALUES (1)", reason="r")["isError"]   # no agent
+    assert not run(writer, "INSERT INTO plans.runs VALUES (1, 'x')", "Blue").get("isError")
+    assert not run(writer, "SELECT count(*) FROM plans.runs", "Flow").get("isError")           # reading is open
+    assert one("SELECT agent FROM hippo.change_log WHERE statement LIKE 'INSERT INTO plans.runs%' AND agent IS NOT NULL") == ("Blue",)
+    # a change in an open schema whose trigger writes into a guarded one (hippo.users keeps BOMTree's audit trigger)
+    # is decided on its own table: the audit row it adds to bomtree.audit_log is not checked again
+    r = run(admin, "UPDATE hippo.users SET name = 'Reader (Flow)' WHERE email = 'reader@taraz.tech'", "Flow")
+    assert not r.get("isError"), r
+    assert one("SELECT agent FROM bomtree.audit_log WHERE entity_type = 'users' ORDER BY id DESC LIMIT 1") == ("Flow",)
+    run(admin, "UPDATE hippo.users SET name = 'Reader' WHERE email = 'reader@taraz.tech'", "Flow")
+    assert run(admin, "INSERT INTO bomtree.audit_log (source, action, entity_type) VALUES ('App', 'x', 'x')",
+               "Flow")["isError"]                                                  # a direct write still is
+    # a preview shows the refusal too, and work done without an agent (psql, scripts) is not checked
+    assert tool(client, writer, "run_sql", sql="DELETE FROM plans.runs", reason="r", agent="Flow")["isError"]
+    with psycopg.connect(TEST_URL, autocommit=True) as c:
+        c.execute("TRUNCATE plans.runs")
+        c.execute("BEGIN")
+        c.execute("SELECT set_config('hippo.agent', 'Flow', true)")
+        try:
+            c.execute("TRUNCATE plans.runs")
+            raise AssertionError("TRUNCATE allowed for Flow")
+        except psycopg.Error as e:
+            assert e.sqlstate == "BT403", e
+        c.execute("ROLLBACK")
 
 
 def sign_in(client, email):

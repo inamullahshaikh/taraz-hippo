@@ -52,7 +52,8 @@ def get_ctx(request: Request):
         if not user:                  # switched off: signed out at once
             request.session.clear()
             raise HTTPException(401, {"code": "signed_out", "message": "Not signed in"})
-        conn.execute("SELECT begin_action(%s, 'App')", (uid,))
+        # changes made on this site are the BOMTree app's (hippo.writers, file 7)
+        conn.execute("SELECT begin_action(%s, 'App'), set_config('hippo.agent', 'BOMTree app', true)", (uid,))
         yield Ctx(conn, user)
 
 

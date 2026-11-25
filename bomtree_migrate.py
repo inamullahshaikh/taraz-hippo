@@ -550,7 +550,7 @@ class Loader:
         # "Needs info" = unfinished, set up like a new BOM in the app (create_bom): Under review + Draft
         status_map = {"active": ("Active", "Released"), "under review": ("Under review", "In review"),
                       "archived": ("Archived", "Released"), "not to be used": ("Archived", "Released"),
-                      "needs info": ("Under review", "Draft")}
+                      "needs info": ("Under review", "Draft"), "draft": ("Draft", "Draft")}
         for fam in sorted(self.family_sheet):
             bt, lt = self.family_tab(fam, "BOMs"), self.family_tab(fam, "Lines")
             version_of: dict[str, int] = {}
@@ -572,7 +572,7 @@ class Loader:
                     self.rep.warn(where, f"item {item} belongs to family {self.item_family[item]} in the Items tab")
                 status = clean(r["status"]) or "Active"
                 if status.lower() not in status_map:
-                    self.rep.err(where, "Status must be Active, Under review, Needs info, Not to be used or "
+                    self.rep.err(where, "Status must be Active, Draft, Under review, Needs info, Not to be used or "
                                         f"Archived (is '{status}')")
                     continue
                 status, state = status_map[status.lower()]

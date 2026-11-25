@@ -1,4 +1,4 @@
-"""Tests run against a throwaway bomtree_test database, built fresh from the repo's SQL files 1-3 and 5.
+"""Tests run against a throwaway bomtree_test database, built fresh from the repo's SQL files 1-3 and 5-7.
 
 Set DATABASE_URL to any Postgres 15+ server you may create databases on, e.g.
   docker run -d --name bt-testdb -e POSTGRES_PASSWORD=x -p 55432:5432 postgres:18
@@ -31,7 +31,7 @@ def pytest_sessionstart(session):
         c.execute("CREATE DATABASE bomtree_test")
     with psycopg.connect(TEST_URL, autocommit=True) as c:
         for f in ("1_schema.sql", "2_rules_and_transactions.sql", "3_security_and_seed.sql", "5_page_editing.sql",
-                  "6_hippo.sql"):
+                  "6_hippo.sql", "7_agents_and_drafts.sql"):
             c.execute((REPO / f).read_text("utf-8"))
         for lvl in ("read", "write", "admin"):
             c.execute(f"ALTER ROLE hippo_{lvl} LOGIN PASSWORD 'x'")

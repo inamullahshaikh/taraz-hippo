@@ -195,3 +195,56 @@ def test_a_queued_change_never_overwrites_a_newer_one(client):
     lines = get(client, "'Lines'!A:F", "sheet-usm").json()["values"]
     assert ["PCBA-USM", "C100N", "", "5", "C1 C2", "new cap"] in lines      # the newer change stays
     assert ["USM-3IV", "PCBA-USM", "", "2"] in lines                         # the untouched-elsewhere change went in
+
+
+def test_a_queued_change_that_is_already_there_is_not_held(client):
+    as_user(client, "admin@taraz.tech")
+    base = get(client, "'Lines'!A:F", "sheet-usm").json()["values"][1:]
+    same = [r if r[0] != "USM-3IV" else r[:3] + ["7"] + r[4:] for r in base]
+    assert put(client, f"'Lines'!A2:F{len(same) + 1}", same, "sheet-usm").status_code == 200   # made live first
+    n = len(versions("USM-3IV"))
+    r = put(client, f"'Lines'!A2:F{len(same) + 1}", same, "sheet-usm", base=base)             # the same change, queued
+    assert r.json()["conflicts"] == [] and len(versions("USM-3IV")) == n                       # nothing held, nothing re-saved
+
+
+def test_lines_show_todays_names_after_a_rename(client):
+    """A rename is made on the item or part; every BOM shows the new name, released (frozen) versions too."""
+    as_user(client, "admin@taraz.tech")
+    def rename(item, new_item, part, new_part):
+        with psycopg.connect(TEST_URL, autocommit=True) as c:
+            c.execute("UPDATE bomtree.items SET code = %s WHERE code = %s", (new_item, item))
+            c.execute("UPDATE bomtree.parts SET mpn = %s WHERE mpn = %s", (new_part, part))
+    rename("PCBA-USM", "PCBA-USM-2", "R1K", "R1K-0603")
+    try:
+        lines = get(client, "'Lines'!A:F", "sheet-usm").json()["values"]
+        assert ["USM-3IV", "PCBA-USM-2", ""] == lines[[r[0] for r in lines].index("USM-3IV")][:3]
+        assert ["PCBA-USM", "R1K-0603", "P000001"] in [r[:3] for r in lines]
+        assert not [r for r in lines if r[1] in ("PCBA-USM", "R1K")]
+        assert db("SELECT count(*) FROM bomtree.bom_lines WHERE component_label = 'R1K'")[0][0] > 0   # lines untouched
+    finally:
+        rename("PCBA-USM-2", "PCBA-USM", "R1K-0603", "R1K")
+
+
+def test_draft_boms_stay_unreleased_until_set_active(client):
+    as_user(client, "admin@taraz.tech")
+    assert put(client, "'Items'!A1", [["PCBA_THT-USM", "PCBA_THT", "USM", "SFG", "Proposed", "", "THT board", "", "", "", ""]],
+               mode="append").status_code == 200
+    r = put(client, "'BOMs'!A1", [["PCBA_THT-USM", "PCBA_THT-USM", "Standard", "Yes", "", "Draft", "not worked out yet"]],
+            "sheet-usm", mode="append")
+    assert r.status_code == 200, r.text
+    assert put(client, "'Lines'!A1", [["PCBA_THT-USM", "R1K", "P000001", 4, "", ""]], "sheet-usm", mode="append").status_code == 200
+    assert db("SELECT status FROM bomtree.boms WHERE legacy_key = 'PCBA_THT-USM'") == [("Draft",)]
+    assert versions("PCBA_THT-USM") == [(1, "Draft")]                     # lines saved, nothing released
+    boms = get(client, "'BOMs'!A:G", "sheet-usm").json()["values"]
+    assert ["PCBA_THT-USM", "PCBA_THT-USM", "Standard", "Yes", "", "Draft", "not worked out yet"] in boms
+    # changes made on the BOMTree site are the BOMTree app's
+    assert db("SELECT DISTINCT agent FROM bomtree.audit_log WHERE entity_type = 'boms' AND entity_label = 'PCBA_THT-USM'") == [
+        ("BOMTree app",)]
+    as_user(client, "guest@partner.org")
+    assert "PCBA_THT-USM" not in [r[0] for r in get(client, "'BOMs'!A:A", "sheet-usm").json()["values"]]
+    as_user(client, "admin@taraz.tech")
+    keys = [r[0] for r in boms]
+    assert put(client, f"'BOMs'!F{keys.index('PCBA_THT-USM') + 1}", [["Active"]], "sheet-usm").status_code == 200
+    assert versions("PCBA_THT-USM") == [(1, "Released")]
+    assert put(client, f"'BOMs'!F{keys.index('PCBA_THT-USM') + 1}", [["Sketch"]], "sheet-usm").json()["detail"]["message"] == (
+        "BOM PCBA_THT-USM: Status must be Active, Draft, To review or Archived (is 'Sketch')")

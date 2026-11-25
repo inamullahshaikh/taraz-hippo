@@ -78,10 +78,13 @@ FAMILY = {
                b.notes
         FROM boms b JOIN items i ON i.id = b.item_id JOIN bom_versions v ON v.id = b.current_version_id
         WHERE i.family_id = %(fam)s AND b.deleted_at IS NULL AND {VISIBLE} ORDER BY b.id"""),
+    # Component is the sub-assembly's or part's name today, not the text saved with the line: a rename shows in
+    # every BOM, released versions too (their lines stay frozen).
     "Lines": (["BOM", "Component", "Code", "Qty", "Ref des", "Note"], f"""
-        SELECT {BOM_KEY}, l.component_label, coalesce(p.code, ''), l.qty, l.ref_des, l.note
+        SELECT {BOM_KEY}, coalesce(ci.code, p.mpn), coalesce(p.code, ''), l.qty, l.ref_des, l.note
         FROM boms b JOIN items i ON i.id = b.item_id JOIN bom_versions v ON v.id = b.current_version_id
         JOIN bom_lines l ON l.bom_version_id = v.id LEFT JOIN parts p ON p.id = l.part_id
+        LEFT JOIN items ci ON ci.id = l.child_item_id
         WHERE i.family_id = %(fam)s AND b.deleted_at IS NULL AND {VISIBLE} ORDER BY b.id, l.seq"""),
     "Old lines": (["Old item", "Old code", "Old tool", "Component", "Code", "Qty", "Ref des", "Note"], """
         SELECT old_item, old_code, old_tool, component, part_code, qty, ref_des, note

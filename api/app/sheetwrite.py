@@ -19,8 +19,9 @@ from psycopg.types.json import Jsonb
 from .routers.sheets import TZ, parse_range, read_tab, tabs_for
 
 ODOO_CODE = re.compile(r"^P\d{6}$")
-# sheet status -> boms.status (the page writes To review; the sheets also had the migration's words)
-BOM_STATUS = {"active": "Active", "to review": "Under review", "under review": "Under review",
+# sheet status -> boms.status (the page writes To review; the sheets also had the migration's words).
+# A Draft is a new BOM not fully worked out yet: like Under review, it is released only once set Active.
+BOM_STATUS = {"active": "Active", "draft": "Draft", "to review": "Under review", "under review": "Under review",
               "needs info": "Under review", "archived": "Archived", "not to be used": "Archived"}
 
 
@@ -157,7 +158,7 @@ def changed(cur, old, new, key):
     C, B, N = group(cur, key), group(old, key), group(new, key)
     out, conflicts = {}, []
     for k in list(B) + [k for k in N if k not in B]:
-        if B.get(k) == N.get(k):
+        if B.get(k) == N.get(k) or C.get(k) == N.get(k):     # not changed, or already so: nothing to save or hold
             continue
         if C.get(k) != B.get(k):
             conflicts.append(k)
@@ -258,7 +259,7 @@ def boms(ctx, fam, cur, old, new):
         key, item, option, default, when_to_use, status, notes = row
         st = BOM_STATUS.get(status.lower() or "active")
         if not st:
-            bad(f"BOM {key}: Status must be Active, To review or Archived (is '{status}')")
+            bad(f"BOM {key}: Status must be Active, Draft, To review or Archived (is '{status}')")
         it = q(ctx, "SELECT id, family_id FROM items WHERE code = %s AND deleted_at IS NULL", item).fetchone()
         if not it:
             bad(f"BOM {key}: item '{item}' is not in the Items tab")
@@ -440,7 +441,7 @@ def side(v):
 
 
 def replace_whole(ctx, fam, tab, cur, old, new):
-    if old == new:
+    if old == new or cur == new:
         return []
     if cur != old:
         return [{"tab": tab, "key": "(whole tab)"}]

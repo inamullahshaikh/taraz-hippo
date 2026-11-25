@@ -41,9 +41,11 @@ def log(conn, who, command, statement, reason=None, books_note=None):
                  (who, command, statement, reason, books_note or None))
 
 
-def acting_as(conn, uid, email):
-    """Changes are recorded under the person: hippo.who for the change log, bomtree.user_id for BOMTree's audit log."""
-    conn.execute("SELECT set_config('hippo.who', %s, true), set_config('bomtree.user_id', %s, true)", (email, str(uid)))
+def acting_as(conn, uid, email, agent=""):
+    """Changes are recorded under the person: hippo.who for the change log, bomtree.user_id for BOMTree's audit log;
+    and under the agent, which hippo.writers checks. The People page names no agent, so it is not checked."""
+    conn.execute("SELECT set_config('hippo.who', %s, true), set_config('bomtree.user_id', %s, true), "
+                 "set_config('hippo.agent', %s, true)", (email, str(uid), agent))
 
 
 # The connector ------------------------------------------------------------------------
@@ -53,9 +55,11 @@ INFO = {"name": "Hippo", "instructions": (
     "hippo (people, access levels, change_log), and any added later. Always write schema.table. Find tables with "
     "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', "
     "'information_schema'), and columns in information_schema.columns. Read with query. Change with run_sql: the first "
-    "call is a preview that saves nothing; show the person what it did, then call again with confirm: true. Change "
-    "bomtree tables with ALTER TABLE; never drop and re-create them, because the BOMTree app's rights and audit "
-    "triggers are on the existing tables.")}
+    "call is a preview that saves nothing; show the person what it did, then call again with confirm: true. Every "
+    "change names the agent making it (agent). hippo.writers lists which agents may change a schema's tables; a "
+    "schema not listed there is open to all. After adding a table to a listed schema, run "
+    "SELECT hippo.guard_schema('<schema>'). Change bomtree tables with ALTER TABLE; never drop and re-create them, "
+    "because the BOMTree app's rights and audit triggers are on the existing tables.")}
 
 TOOLS = [
     {"name": "query", "description": "Runs one read-only SQL statement on Hippo and returns at most 500 rows. "
@@ -70,8 +74,9 @@ TOOLS = [
          "sql": {"type": "string"},
          "reason": {"type": "string", "description": "Why, in one sentence"},
          "books_note": {"type": "string", "description": "The Books note that records the decision, if there is one"},
-         "confirm": {"type": "boolean", "description": "true saves the change; leave it out for a preview"}},
-         "required": ["sql", "reason"]}},
+         "confirm": {"type": "boolean", "description": "true saves the change; leave it out for a preview"},
+         **connector.AGENT},
+         "required": ["sql", "reason", "agent"]}},
 ]
 
 
@@ -112,9 +117,10 @@ def call(uid, name, args):
         reason = (args.get("reason") or "").strip()
         if not reason:
             raise HTTPException(422, "Give a reason: it goes in the change log")
+        agent = connector.agent_of(args)
         with connect(me["level"]) as conn:
             with conn.transaction():
-                acting_as(conn, uid, me["email"])
+                acting_as(conn, uid, me["email"], agent)
                 out = connector.sql_rows(conn, args.get("sql"))
                 if args.get("confirm") is not True:
                     out.update(saved=False, note="Preview: nothing was saved. Show the person, then call again with confirm: true.")
