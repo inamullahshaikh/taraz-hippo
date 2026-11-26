@@ -56,7 +56,7 @@ INDEX_TABS = {
         "code": "Item", "prefix": "Prefix", "family": "Family", "level": "Level", "status": "Status",
         "built_by": "Built by", "description": "What it is", "odoo_today": "Today in Odoo",
         "odoo_code": "Odoo code", "notes": "Notes", "brain_url": "Brain diagram",
-        "block_override": "Block (override)"}},
+        "block_override": "Block (override)", "bt_no": "BT no."}},
     "Conversions": {"required": True, "cols": {
         "old_tool": "Old tool", "old_item": "Old item", "old_code": "Old code", "change": "Change",
         "new_item": "New item", "note": "Note"}},
@@ -115,6 +115,7 @@ FAMILY_TABS = {
 }
 
 ODOO_CODE = re.compile(r"^P\d{6}$")
+BT_NO = re.compile(r"^BT-\d{4,}$")
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +480,7 @@ class Loader:
 
     def load_items(self):
         t = self.index_tab("Items")
+        bt_of = {}                                               # BT no. -> item, for duplicates
         for n, r in t.rows:
             code = clean(r["code"])
             where = t.at(n)
@@ -504,14 +506,25 @@ class Loader:
             blk = clean(r["block_override"])
             if blk and blk not in self.block_id:
                 self.rep.warn(where, f"block override '{blk}' is not in the Blocks tab; ignored")
+            bt = clean(r["bt_no"]) or None
+            if bt and not BT_NO.match(bt):
+                self.rep.err(where, f"BT no. '{bt}' should look like BT-0123")
+                continue
+            if bt in bt_of:
+                self.rep.err(where, f"BT no. {bt} is also the number of {bt_of[bt]}")
+                continue
+            if bt:
+                bt_of[bt] = code
+            else:
+                self.rep.warn(where, f"item {code} has no BT no.")
             prefix = clean(r["prefix"]) or code.split("-")[0]
             self.item_id[code] = self.one("""
                 INSERT INTO items (code, prefix, family_id, level, status, built_by, description, odoo_today,
-                                   odoo_code, notes, brain_url, block_override_id, archived_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, CASE WHEN %s THEN now() END) RETURNING id""",
+                                   odoo_code, notes, brain_url, block_override_id, bt_no, archived_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, CASE WHEN %s THEN now() END) RETURNING id""",
                 (code, prefix, self.family_id[fam], level, status, or_none(r["built_by"]),
                  or_none(r["description"]), or_none(r["odoo_today"]), odoo, or_none(r["notes"]),
-                 or_none(r["brain_url"]), self.block_id.get(blk), status.lower() == "archived"))
+                 or_none(r["brain_url"]), self.block_id.get(blk), bt, status.lower() == "archived"))
             self.item_family[code] = fam
         dup = self.q("SELECT odoo_code, string_agg(code, ', ') FROM items WHERE odoo_code IS NOT NULL "
                      "GROUP BY odoo_code HAVING count(*) > 1").fetchall()

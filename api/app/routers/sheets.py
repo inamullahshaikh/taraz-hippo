@@ -25,9 +25,9 @@ INDEX = {
         SELECT f.code, f.status, f.old_tools, f.notes, f.legacy_sheet_id, f.drive_folder_url, u.email
         FROM families f LEFT JOIN users u ON u.id = f.owner_id WHERE f.archived_at IS NULL ORDER BY f.id"""),
     "Items": (["Item", "Prefix", "Family", "Level", "Status", "Built by", "What it is", "Today in Odoo", "Odoo code",
-               "Notes", "Brain diagram", "Block (override)"], """
+               "Notes", "Brain diagram", "Block (override)", "BT no."], """
         SELECT i.code, i.prefix, f.code, i.level, i.status, i.built_by, i.description, i.odoo_today, i.odoo_code,
-               i.notes, i.brain_url, b.name
+               i.notes, i.brain_url, b.name, i.bt_no
         FROM items i JOIN families f ON f.id = i.family_id LEFT JOIN blocks b ON b.id = i.block_override_id
         WHERE i.deleted_at IS NULL ORDER BY i.id"""),
     "Conversions": (["Old tool", "Old item", "Old code", "Change", "New item", "Note"], """

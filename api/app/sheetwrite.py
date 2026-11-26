@@ -19,6 +19,7 @@ from psycopg.types.json import Jsonb
 from .routers.sheets import TZ, parse_range, read_tab, tabs_for
 
 ODOO_CODE = re.compile(r"^P\d{6}$")
+BT_NO = re.compile(r"^BT-\d{4,}$")
 # sheet status -> boms.status (the page writes To review; the sheets also had the migration's words).
 # A Draft is a new BOM not fully worked out yet: like Under review, it is released only once set Active.
 BOM_STATUS = {"active": "Active", "draft": "Draft", "to review": "Under review", "under review": "Under review",
@@ -127,8 +128,23 @@ def write(ctx, sheet_id, rng, values, mode, base=None):
         return []
     header = tabs[tab][0]
     cur = read_tab(ctx.conn, sheet_id, tab, ctx.uid)
+    if tab == "Items":       # BT no. (M) goes with the item, not the row: a copy's rows get the number the item has
+        bt = {r[0]: r[12] for r in cur[1:]}
+        if base is not None:
+            base = [(list(r) + [""] * 12)[:12] + [bt.get(t(r[0]), "") if r else ""] for r in base]
     start = [header] + base if base is not None else cur
     new = apply(start, mode, c1, r1, values, len(header))
+    if tab == "Items":
+        wrote_bt = any(c1 - 1 <= 12 < c1 - 1 + len(v or []) for v in values or [])
+        def own(r):
+            if not any(t(c) for c in r[:12]):          # a row the page cleared is empty, number and all
+                return [""] * len(r)
+            if t(r[0]) in bt and (not wrote_bt or not t(r[12])):
+                # M not written (the page's old row removal rewrote only A:K, so M stayed with the row instead of
+                # the item), or written empty: the item keeps its own number
+                return r[:12] + [bt[t(r[0])]]
+            return r
+        new = [own(r) for r in new]
     if [t(c) for c in new[0]] != header:
         bad(f"The columns of {tab} can't be changed here")
     w = len(header)
@@ -193,13 +209,13 @@ def items(ctx, _, cur, old, new):
     todo, conflicts = changed(cur, old, new, lambda r: r[0])
     for code, rows in todo.items():
         row = single(rows, "Item")
-        it = q(ctx, "SELECT id, family_id, deleted_at FROM items WHERE code = %s", code).fetchone()
+        it = q(ctx, "SELECT id, family_id, deleted_at, bt_no FROM items WHERE code = %s", code).fetchone()
         if row is None:                                        # removed from the page: hidden, kept for history
             if it:
                 need(ctx, "item.archive", it["family_id"])
                 q(ctx, "UPDATE items SET deleted_at = now(), archived_at = coalesce(archived_at, now()) WHERE id = %s", it["id"])
             continue
-        code, prefix, fam, level, status, by, what, today, odoo, notes, brain, block = row
+        code, prefix, fam, level, status, by, what, today, odoo, notes, brain, block, bt = row
         f = q(ctx, "SELECT id FROM families WHERE code = %s AND archived_at IS NULL", fam).fetchone()
         if not f:
             bad(f"Item {code}: family '{fam}' is not a BOMTree family")
@@ -208,27 +224,37 @@ def items(ctx, _, cur, old, new):
             bad(f"Item {code}: Level must be FG or SFG (is '{level}')")
         if odoo and not ODOO_CODE.match(odoo):
             bad(f"Item {code}: Odoo code '{odoo}' should look like P012345")
+        if bt and not BT_NO.match(bt):
+            bad(f"Item {code}: BT no. '{bt}' should look like BT-0123")
+        if bt and it and it["bt_no"] and bt != it["bt_no"]:
+            bad(f"Item {code} is {it['bt_no']}: a BT no. never changes (this write says {bt})")
+        if bt and not (it and it["bt_no"]):
+            other = q(ctx, "SELECT code FROM items WHERE bt_no = %s", bt).fetchone()
+            if other:
+                bad(f"Item {code}: {bt} is the number of {other['code']}, and a number never moves to another item "
+                    f"(a rename changes the item's code)")
         blk = q(ctx, "SELECT id FROM blocks WHERE name = %s", block).fetchone() if block else None
         vals = {"prefix": prefix or code.split("-")[0], "family_id": f["id"], "level": level, "status": status or "Proposed",
                 "built_by": by or None, "description": what or None, "odoo_today": today or None,
                 "odoo_code": odoo or None, "notes": notes or None, "brain_url": brain or None,
-                "block_override_id": blk and blk["id"], "archived": (status or "").lower() == "archived"}
+                "block_override_id": blk and blk["id"], "bt_no": bt or None, "archived": (status or "").lower() == "archived"}
         if it and it["deleted_at"] is None:
             need(ctx, "bom.edit", it["family_id"])
         need(ctx, "item.create" if not it or it["deleted_at"] else "bom.edit", f["id"])
+        # an empty BT no. may be filled; without one the item has none: the sheet hands them out until the switch
         sets = ("prefix = %(prefix)s, family_id = %(family_id)s, level = %(level)s, status = %(status)s, "
                 "built_by = %(built_by)s, description = %(description)s, odoo_today = %(odoo_today)s, "
                 "odoo_code = %(odoo_code)s, notes = %(notes)s, brain_url = %(brain_url)s, "
-                "block_override_id = %(block_override_id)s, deleted_at = NULL, "
+                "block_override_id = %(block_override_id)s, bt_no = coalesce(bt_no, %(bt_no)s), deleted_at = NULL, "
                 "archived_at = CASE WHEN %(archived)s THEN coalesce(archived_at, now()) END")
         if it:
             ctx.conn.execute(f"UPDATE items SET {sets} WHERE id = %(id)s", {**vals, "id": it["id"]})
         else:
             ctx.conn.execute("""INSERT INTO items (code, prefix, family_id, level, status, built_by, description, odoo_today,
-                                odoo_code, notes, brain_url, block_override_id, archived_at)
+                                odoo_code, notes, brain_url, block_override_id, bt_no, archived_at)
                                 VALUES (%(code)s, %(prefix)s, %(family_id)s, %(level)s, %(status)s, %(built_by)s,
                                 %(description)s, %(odoo_today)s, %(odoo_code)s, %(notes)s, %(brain_url)s,
-                                %(block_override_id)s, CASE WHEN %(archived)s THEN now() END)""", {**vals, "code": code})
+                                %(block_override_id)s, %(bt_no)s, CASE WHEN %(archived)s THEN now() END)""", {**vals, "code": code})
     return [{"tab": "Items", "key": k} for k in conflicts]
 
 

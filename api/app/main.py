@@ -79,8 +79,9 @@ def signin():
 
 
 @app.get("/{name}.js")
-def script(name: str):
-    if name not in ("bt-shim", "tos-launcher") or not (STATIC / f"{name}.js").exists():
+def script(name: str, request: Request):
+    # the launcher holds internal links and names: only for people signed in (bomtree.html, which loads it, is too)
+    if name not in ("bt-shim", "tos-launcher") or not (STATIC / f"{name}.js").exists()             or (name == "tos-launcher" and not request.session.get("uid")):
         return JSONResponse({"detail": "Not found"}, 404)
     return FileResponse(STATIC / f"{name}.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 

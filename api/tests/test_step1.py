@@ -36,10 +36,12 @@ def test_signed_out_gets_nothing(client):
     assert get(client, "'Items'!A:L").status_code == 401
     assert client.get("/", follow_redirects=False).headers["location"] == ("/signin" if PAGE.exists() else "/admin")
     assert "<h1>" + ("BOMTree" if PAGE.exists() else "Hippo") + "</h1>" in client.get("/signin").text
+    assert client.get("/tos-launcher.js").status_code == 404        # internal links and names: signed-in people only
 
 
 def test_tabs_come_back_as_the_sheet_had_them(client):
     as_user(client, "admin@taraz.tech")
+    assert client.get("/tos-launcher.js").status_code == (200 if (PAGE.parent / "tos-launcher.js").exists() else 404)
     items = get(client, "'Items'!A:L").json()["values"]
     assert items[0][:4] == ["Item", "Prefix", "Family", "Level"]
     assert items[1][:4] == ["USM-3IV", "FG", "USM", "FG"] and items[1][8] == "P016569"
@@ -163,6 +165,50 @@ def test_removing_an_item_hides_it_but_keeps_it(client):
     assert put(client, f"'Items'!A2:L{len(keep) + 1}", keep).status_code == 200
     assert "PackA-USM" not in [r[0] for r in get(client, "'Items'!A:A").json()["values"]]
     assert db("SELECT deleted_at IS NOT NULL FROM bomtree.items WHERE code = 'PackA-USM'") == [(True,)]
+
+
+def test_bt_no_comes_from_the_sheet_and_never_changes(client):
+    as_user(client, "admin@taraz.tech")
+    nos = lambda: {r[0]: (r + [""] * 13)[12] for r in get(client, "'Items'!A:M").json()["values"][1:]}
+    assert get(client, "'Items'!M1").json()["values"] == [["BT no."]]
+    assert list(nos().values()) == ["", "", ""]                  # none made up: the sheet hands them out until the switch
+    assert put(client, "'Items'!M2:M4", [["BT-0001"], ["BT-0002"], ["BT-0003"]]).status_code == 200    # filled in
+    item = lambda code, bt="": [code, code.split("-")[0], "USM", "SFG"] + [""] * 8 + ([bt] if bt else [])
+    assert put(client, "'Items'!A1", [item("PCBA_X-USM", "BT-0042"), item("PCBA_Y-USM", "BT-0043")],
+               mode="append").status_code == 200
+    # the page's old removal rewrote A:K only: the rows below moved up and M stayed put. Each item keeps its own number.
+    rows = get(client, "'Items'!A:L").json()["values"][1:]
+    keep = [(r + [""] * 12)[:12] for r in rows if r[0] != "PCBA_X-USM"] + [[""] * 12]
+    assert put(client, f"'Items'!A2:L{len(keep) + 1}", keep).status_code == 200
+    want = {"USM-3IV": "BT-0001", "PCBA-USM": "BT-0002", "PCBA_SMD-USM": "BT-0003"}
+    assert nos() == {**want, "PCBA_Y-USM": "BT-0043"}
+    rows = get(client, "'Items'!A:M").json()["values"][1:]       # the new removal moves M with its row
+    keep = [(r + [""] * 13)[:13] for r in rows if r[0] != "PCBA_Y-USM"] + [[""] * 13]
+    assert put(client, f"'Items'!A2:M{len(keep) + 1}", keep).status_code == 200
+    assert nos() == want
+    r = put(client, "'Items'!M2", [["BT-0999"]])
+    assert r.status_code == 422 and "never changes" in r.text
+    r = put(client, "'Items'!A1", [item("PCBA_Z-USM", "BT-0042")], mode="append")
+    assert r.status_code == 422 and "PCBA_X-USM" in r.text       # removed items keep theirs; a number never moves
+    assert put(client, "'Items'!A1", [item("PCBA_Z-USM", "42")], mode="append").status_code == 422
+    assert put(client, "'Items'!A1", [item("PCBA_Z-USM")], mode="append").status_code == 200
+    assert db("SELECT bt_no FROM bomtree.items WHERE code IN ('PCBA_Z-USM', 'PCBA_X-USM') ORDER BY code") == [
+        ("BT-0042",), (None,)]                                    # PCBA_Z-USM has none until its number is written in
+    with psycopg.connect(TEST_URL) as c:
+        with pytest.raises(psycopg.errors.RaiseException):
+            c.execute("UPDATE bomtree.items SET bt_no = 'BT-0999' WHERE code = 'USM-3IV'")
+        c.rollback()
+
+
+def test_a_change_queued_on_the_copy_is_not_held_for_its_number(client):
+    """The page's copy of Items: made before file 8 (rows end at L), or with no number yet for an item that has one."""
+    as_user(client, "admin@taraz.tech")
+    for width, note in ((12, "changed on the copy"), (13, "changed again")):
+        base = [(r + [""] * 12)[:12] + [""] * (width - 12) for r in get(client, "'Items'!A:M").json()["values"][1:]]
+        queued = [r[:9] + [note] + r[10:] if r[0] == "PCBA-USM" else r for r in base]
+        r = put(client, f"'Items'!A2:{'LM'[width - 12]}{len(queued) + 1}", queued, base=base)
+        assert r.status_code == 200 and r.json()["conflicts"] == [], r.text
+        assert db("SELECT notes, bt_no FROM bomtree.items WHERE code = 'PCBA-USM'") == [(note, "BT-0002")]
 
 
 def test_log_rows_are_added_and_whole_tabs_replaced(client):
