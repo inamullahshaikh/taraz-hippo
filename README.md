@@ -121,6 +121,9 @@ Backups taken just before going live (pg_dump, restore tested) are kept outside 
    - Afterwards `9_buzz_check.sql` must end with `buzz checks passed`.
    - Through the Hippo connector, admins read chats with `run_sql` (its preview returns rows): `query` runs as `hippo_read`, which cannot. An admin can still re-share chats (a view or a copy in a schema they own is readable by every reader), so a Hippo admin is a chat reader.
    - Railway's TCP proxy cannot limit who connects by IP, and Postgres sees only the proxy's address, so the limits are the password, TLS (`sslmode=require` on the client) and what the login may do.
+10. **Uyumsoft e-faturas** (file 10). A daily job (Railway, its own project) copies every e-fatura into `uyumsoft.invoices` (Uyumsoft's list fields, the UBL and the PDF). It never touches Odoo: bills are booked from these rows by hand, from chat. It writes as the login `uyumsoft_sync`, which may only read, add and update that table. Every Hippo reader reads it (the Hippo connector's `query`; not the BOMTree connector, which runs as `bomtree_app`); nobody else writes it, because bills are booked from it.
+   - Run `10_uyumsoft.sql` as `postgres`, as file 9: `psql $env:BOMTREE_DB -X -v ON_ERROR_STOP=1 -1 -f 10_uyumsoft.sql`.
+   - Then the login, once, in psql as `postgres`: `CREATE ROLE uyumsoft_sync LOGIN CONNECTION LIMIT 2 IN ROLE uyumsoft_writer;` and `\password uyumsoft_sync`. The job's `HIPPO_URL` is the TCP proxy address with this login and `?sslmode=no-verify` (node-postgres' name for libpq's `require`).
 
 ## How it fits together
 
