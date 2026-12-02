@@ -27,6 +27,15 @@ class S:
     HIPPO_READ_URL = e("HIPPO_READ_URL", "")
     HIPPO_WRITE_URL = e("HIPPO_WRITE_URL", "")
     HIPPO_ADMIN_URL = e("HIPPO_ADMIN_URL", "")
+    # MongoDB and the object store (a Railway bucket; the AWS_* names are the ones its credentials come under).
+    # Their APIs answer 503 until these are set: in Railway, references to the MongoDB service and the bucket.
+    MONGO_URL = e("MONGO_URL", "")
+    S3_ENDPOINT = e("AWS_ENDPOINT_URL", "")
+    S3_BUCKET = e("AWS_S3_BUCKET_NAME", "")
+    S3_KEY_ID = e("AWS_ACCESS_KEY_ID", "")
+    S3_SECRET = e("AWS_SECRET_ACCESS_KEY", "")
+    S3_REGION = e("AWS_DEFAULT_REGION", "auto")
+    S3_URL_STYLE = e("AWS_S3_URL_STYLE", "virtual")      # path or virtual(-host)
 
     # The Google Sheets the page was written for; the server answers their tabs from Postgres.
     # Their IDs are set in Railway, not here: the code is in a public repo.

@@ -8,7 +8,7 @@ from fastapi import APIRouter, Body, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import auth, connector, hippo
+from . import auth, connector, hippo, mongo, storage
 from .db import pool
 from .routers import sheets
 from .settings import S, startup_problems
@@ -50,6 +50,11 @@ api.include_router(sheets.router)
 app.include_router(api)
 app.include_router(connector.router)   # /mcp, /oauth/*, /.well-known/*: the claude.ai connector
 app.include_router(hippo.router)       # /hippo/mcp: the Hippo connector; /admin: the People page
+app.include_router(mongo.router)       # /api/v1/mongo: MongoDB
+app.include_router(storage.router)     # /api/v1/storage: the object store (a Railway bucket)
+for part in (mongo, storage):          # their refusals as clear 4xx answers, not 500s
+    for exc in part.ERRORS:
+        app.add_exception_handler(exc, part.error)
 
 
 @cache

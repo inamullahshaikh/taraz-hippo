@@ -39,13 +39,19 @@ class Ctx:
             raise HTTPException(403, {"code": "no_role", "message": "You have no role in BOMTree yet. Ask an admin."})
 
 
-def get_ctx(request: Request):
+def session_uid(request: Request):
+    """The signed-in person's id from the session cookie; a session unused for SESSION_HOURS has ended."""
     uid, seen, now = request.session.get("uid"), request.session.get("seen", 0), time.time()
     if not uid or now - seen > S.SESSION_HOURS * 3600:
         request.session.clear()
         raise HTTPException(401, {"code": "signed_out", "message": "Not signed in"})
     if now - seen > 60:
         request.session["seen"] = int(now)
+    return uid
+
+
+def get_ctx(request: Request):
+    uid = session_uid(request)
     with tx() as conn:
         user = conn.execute("SELECT id, email, name FROM users WHERE id = %s AND active AND NOT is_system",
                             (uid,)).fetchone()

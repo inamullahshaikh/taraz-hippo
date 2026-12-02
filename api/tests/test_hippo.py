@@ -149,6 +149,59 @@ def test_writers_keep_a_schema_to_its_agents(client):
         c.execute("ROLLBACK")
 
 
+def test_busy_limit():
+    """The MongoDB and object store APIs run at most N calls at once; past that, 503 at once, not a queue that
+    would hold the app's worker threads."""
+    import asyncio
+
+    import httpx
+    from fastapi import APIRouter, FastAPI
+
+    from app.hippo import busy_limited
+    router, release = APIRouter(route_class=busy_limited("Thing", 1)), asyncio.Event()
+
+    @router.get("/slow")
+    async def slow():
+        await release.wait()
+        return {"ok": True}
+    app = FastAPI()
+    app.include_router(router)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            first = asyncio.create_task(c.get("/slow"))
+            await asyncio.sleep(0.2)
+            second = await c.get("/slow")
+            release.set()
+            out = [(await first).status_code, second.status_code, second.headers.get("retry-after")]
+            out.append((await c.get("/slow")).status_code)       # free again once the first is done
+            return out
+    assert asyncio.run(run()) == [200, 503, "5", 200]
+
+
+def test_a_stopped_change_says_what_already_ran():
+    """When the change log can't be written, a call stops before the next step and says which steps already ran."""
+    import pytest
+    from fastapi import HTTPException
+
+    from app.hippo import Changes
+
+    def write(command, objects, statement):
+        if written:
+            raise psycopg.OperationalError("the connection is gone")
+        written.append(command)
+        return 1
+    written = []
+    first = Changes(write)
+    first("storage copy", "a -> b", "")
+    with pytest.raises(HTTPException) as e:
+        first("storage delete", "a", "")
+    assert e.value.status_code == 503 and "stopped after: storage copy (a -> b)" in e.value.detail
+    with pytest.raises(HTTPException) as e:
+        Changes(write)("storage put", "x", "")
+    assert "nothing was changed" in e.value.detail
+
+
 def sign_in(client, email):
     client.cookies.clear()
     assert client.post("/api/v1/auth/dev-login", json={"email": email}).status_code == 200

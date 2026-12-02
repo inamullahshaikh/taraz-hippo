@@ -1,0 +1,5 @@
+# For the tests: pytest, and moto as a local S3 for tests/test_storage.py.
+# tests/test_mongo.py needs a MongoDB to test on (a Docker container: see the top of that file).
+-r requirements.txt
+pytest==9.2.0
+moto[server]==5.2.6

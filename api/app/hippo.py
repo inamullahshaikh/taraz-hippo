@@ -4,23 +4,29 @@
   A person's level in hippo.access (read, write or admin) picks the database login their SQL runs as, so Postgres
   itself enforces it: read only reads, write changes rows, admin owns the tables and may change structure too.
 - /admin is the People page: Hippo admins add people and set their Hippo level and BOMTree roles.
+- /api/v1/mongo and /api/v1/storage (mongo.py, storage.py): MongoDB and the object store, by the same levels.
 Every change made here goes to hippo.change_log; structure changes made any other way get there by an event trigger.
 """
+import asyncio
+import logging
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import unquote
 
 import psycopg
-from fastapi import APIRouter, Body, Header, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.routing import APIRoute
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 from . import connector
-from .auth import CTX, clean_email
+from .auth import CTX, clean_email, session_uid
 from .db import tx
 from .settings import S
 
 router = APIRouter()
+logger = logging.getLogger("bomtree")
 LEVELS = ("read", "write", "admin")
 PAGE = Path(__file__).parent / "static" / "admin.html"
 
@@ -36,9 +42,13 @@ def connect(level):
                            options="-c statement_timeout=60s -c lock_timeout=2s")
 
 
-def log(conn, who, command, statement, reason=None, books_note=None):
-    conn.execute("INSERT INTO hippo.change_log (who, command, statement, reason, books_note) VALUES (%s, %s, %s, %s, %s)",
-                 (who, command, statement, reason, books_note or None))
+def log(conn, who, command, statement, reason=None, books_note=None, objects=None):
+    # Postgres text holds no NUL and no lone surrogate (JSON may carry "\ud800"): a key or header with one must not
+    # stop a change that already happened from being logged
+    row = [v.replace("\x00", "").encode("utf-8", "replace").decode("utf-8") if isinstance(v, str) else v
+           for v in (who, command, objects, statement, reason, books_note or None)]
+    return conn.execute("INSERT INTO hippo.change_log (who, command, objects, statement, reason, books_note) "
+                        "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id", row).fetchone()["id"]
 
 
 def acting_as(conn, uid, email, agent=""):
@@ -101,12 +111,134 @@ def need(me, level):
         raise HTTPException(403, f"This needs {level} access to Hippo. Ask a Hippo admin (People page: /admin).")
 
 
-def call(uid, name, args):
+def person(uid):
+    """The person and their Hippo level (None: no Hippo access)."""
     with tx() as conn:
         me = conn.execute("""SELECT u.id, u.email, a.level FROM hippo.users u LEFT JOIN hippo.access a ON a.user_id = u.id
                              WHERE u.id = %s AND u.active AND NOT u.is_system""", (uid,)).fetchone()
     if not me:
         raise HTTPException(401, "Your access was switched off")
+    return me
+
+
+def level(lvl):
+    """The REST APIs' check (MongoDB, the object store): the caller signs in with the connector's OAuth token
+    (Authorization: Bearer, for apps, agents and scripts) or the session cookie (Hippo's own pages)."""
+    def check(request: Request, authorization: str = Header(None)):
+        me = person(connector.bearer_user(authorization, "/hippo/mcp") if authorization else session_uid(request))
+        need(me, lvl)
+        return me
+    return Depends(check)
+
+
+READ, WRITE, ADMIN = level("read"), level("write"), level("admin")
+
+
+def busy_limited(name, at_once, bad_input=()):
+    """A route class for the MongoDB and object store APIs: at most at_once calls run together, since each holds
+    one of the app's ~40 worker threads and a slow one may take a minute; past that, 503 at once, so the
+    connectors, People page and sign-in keep theirs. Exceptions in bad_input become 422s. An endpoint that needs a
+    thread for only part of its work stays off the class and takes its slot there: async with Route.take() (503
+    when all are taken), or async with Route.slots (waits; for the chunks of a download already under way)."""
+    slots = asyncio.Semaphore(at_once)
+
+    def take():
+        if slots.locked():                 # no await between this and taking a slot: one event loop, no race
+            raise HTTPException(503, f"{name} is busy: too many calls at once. Try again in a few seconds.",
+                                headers={"Retry-After": "5"})
+        return slots
+
+    class Route(APIRoute):
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+
+            async def run(request):
+                async with take():
+                    try:
+                        return await handler(request)
+                    except bad_input as e:
+                        raise HTTPException(422, str(e)) from None
+            return run
+    Route.take, Route.slots = staticmethod(take), slots
+    return Route
+
+
+def header(request, name):
+    """A header's text; percent-encode it to send more than plain ASCII (X-Hippo-Reason: %C3%BC ...)."""
+    return unquote(request.headers.get(name) or "").replace("\x00", "").strip()[:2000] or None
+
+
+class Changes:
+    """What one call changes, in hippo.change_log. changes(command, objects, statement) is called just before each
+    change, and its row is written and committed there and then: whatever happens next (a lost connection, a
+    redeploy), the log already says it was tried. Afterwards done(), done("3 changed") when the result says more,
+    or drop() when it changed nothing; those, and a failure, add a second row. A failed change may still have
+    partly happened: a many-document update stops at the first document it can't change; a timeout leaves it unknown."""
+    def __init__(self, write):
+        self.write, self.open, self.after, self.ran = write, None, [], []
+
+    def __call__(self, command, objects, statement):
+        if self.open:                       # the step before this one finished
+            self.done()
+        try:
+            row = self.write(command, objects, statement)
+        except psycopg.Error as e:          # this step has not run: say what did
+            raise HTTPException(503, "Hippo can't write its change log right now, so it stopped" + (
+                f" after: {'; '.join(self.ran)}" if self.ran else "; nothing was changed") +
+                ". Try again in a few seconds.", headers={"Retry-After": "5"}) from e
+        self.open = (command, objects, row)
+
+    def done(self, outcome=None):
+        command, objects, row = self.open
+        if outcome:                         # the second row names the first, so the two can be told apart
+            self.after.append((f"{command}: {outcome}", objects, f"outcome of change_log #{row}"))
+        self.ran.append(f"{command} ({objects})")
+        self.open = None
+
+    def drop(self):
+        self.done("changed nothing")
+
+
+@contextmanager
+def changed(me, request):
+    """For changes outside Postgres (MongoDB, the object store): yields Changes, which log each change in
+    hippo.change_log under the person, with the agent (X-Hippo-Agent, default 'API'), reason (X-Hippo-Reason)
+    and Books note (X-Hippo-Books-Note) the caller sent. The log's connection is made first and held (outside a
+    transaction) while MongoDB or the bucket works: if the level's 20 connections are all in use, 503 and nothing
+    changes."""
+    agent = (header(request, "x-hippo-agent") or "API")[:80]
+    reason, note = header(request, "x-hippo-reason"), header(request, "x-hippo-books-note")
+    try:
+        conn = connect(me["level"])
+    except psycopg.OperationalError:
+        raise HTTPException(503, "Hippo's database is busy: try again in a few seconds", headers={"Retry-After": "5"}) from None
+
+    def write(command, objects, statement):
+        with conn.transaction():
+            acting_as(conn, me["id"], me["email"], agent)
+            return log(conn, me["email"], command, statement, reason, note, objects)
+
+    changes = Changes(write)                # each row commits on its own: nothing is left to commit at the end
+    try:
+        yield changes
+    except Exception as e:
+        if changes.open:                    # tried, and it did not finish
+            command, objects, row = changes.open
+            failed = str(getattr(e, "detail", None) or e or type(e).__name__)[:300]
+            changes.after.append((f"{command} failed ({failed}); part of it may have happened", objects,
+                                  f"outcome of change_log #{row}"))
+        raise
+    finally:
+        try:
+            for row in changes.after:
+                write(*row)
+        except Exception:                   # the change is logged as tried already: this must not hide its result
+            logger.exception("hippo.change_log: an outcome row for %s was not written", me["email"])
+        conn.close()
+
+
+def call(uid, name, args):
+    me = person(uid)
     if name == "query":
         need(me, "read")
         with connect("read") as conn, conn.transaction():

@@ -9,3 +9,5 @@ httpx==0.28.1
 itsdangerous==2.2.0
 tzdata==2026.6
 python-multipart==0.0.33
+pymongo==4.20.2
+boto3==1.44.17

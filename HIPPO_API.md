@@ -1,6 +1,6 @@
 # Hippo API reference
 
-Everything the Hippo server answers, for connecting another app, agent or MCP client. Taken from the code in `api/app/` (`main.py`, `connector.py`, `hippo.py`, `auth/`, `routers/sheets.py`, `sheetwrite.py`) and the SQL files.
+Everything the Hippo server answers, for connecting another app, agent or MCP client. Taken from the code in `api/app/` (`main.py`, `connector.py`, `hippo.py`, `mongo.py`, `storage.py`, `auth/`, `routers/sheets.py`, `sheetwrite.py`) and the SQL files.
 
 ## 1. Where
 
@@ -16,7 +16,9 @@ Both run the same code, so both answer every endpoint below. Each has its own `S
 | `/hippo/mcp` | **Hippo connector** (MCP): SQL over the whole database | OAuth bearer token |
 | `/mcp` | **BOMTree connector** (MCP): BOMTree as Google-Sheets-shaped tabs, plus SQL | OAuth bearer token |
 | `/oauth/*`, `/.well-known/*` | OAuth 2.1 server for both connectors | none |
-| `/api/v1/...` | REST used by the web pages | session cookie |
+| `/api/v1/mongo/...` | **MongoDB** REST API (section 10) | OAuth bearer token or session cookie |
+| `/api/v1/storage/...` | **Object store** REST API (section 11) | OAuth bearer token or session cookie |
+| `/api/v1/...` (the rest) | REST used by the web pages | session cookie |
 | `/admin` | People page (Hippo admins) | session cookie |
 | `/signin`, `/` | sign-in page; `/` goes to `/admin` on Hippo | none |
 | `/health` | `{"ok": true}` when the database answers | none |
@@ -26,7 +28,7 @@ The files `routers/catalog.py`, `ops.py`, `parts.py`, `versions.py`, `work.py` a
 ## 2. Ways in
 
 1. **MCP + OAuth** (recommended). A person signs in once with Google (or Microsoft) and the client then acts as that person, with that person's rights. Any MCP client that supports remote HTTP servers with OAuth works.
-2. **REST with a session cookie.** Only usable from a browser on the same site (the cookie is `SameSite=Lax`). It's meant for Hippo's own pages.
+2. **REST with a session cookie.** Only usable from a browser on the same site (the cookie is `SameSite=Lax`). It's meant for Hippo's own pages. The MongoDB and object store APIs (sections 10 and 11) also take the OAuth bearer token from section 3, so apps and scripts that sign in themselves can use them. Agents that reach Hippo only through a connector (claude.ai, the Buzz app hub) can't: they call MCP tools, and there are no tools for these yet.
 3. **A dedicated Postgres login.** For machine-to-machine work with no person, such as the Buzz archiver (`buzz_archiver`, file 9). The database owner creates the login and grants it a schema. There are no API keys.
 
 ## 3. Sign-in (OAuth 2.1)
@@ -76,8 +78,8 @@ grant_type=refresh_token&refresh_token=...&client_id=...
 The reply is `{"access_token", "token_type": "Bearer", "expires_in": 3600, "scope": "bomtree", "refresh_token"}`.
 
 - The access token lasts **1 hour** and the refresh token **30 days**. Every refresh issues a new refresh token, so a client that refreshes at least once every 30 days never has to sign in again.
-- A token works on both `/hippo/mcp` and `/mcp` of the service that issued it.
-- **Revoking access:** a Hippo admin switches the person off in `/admin`. Every call then fails at once ("Your access was switched off"). There is no per-token revoke.
+- A token works on `/hippo/mcp`, `/mcp` and the MongoDB and object store APIs of the service that issued it.
+- **Revoking access:** a Hippo admin switches the person off in `/admin`. Every call then fails at once ("Your access was switched off"). There is no per-token revoke. Object store links the person already got keep working until they expire (section 11).
 - Only people a Hippo admin added in `/admin` can sign in. A company-domain address must use the company's Google Workspace account.
 
 ## 4. MCP transport (both connectors)
@@ -236,15 +238,113 @@ The cookie is called `bomtree` and lasts 12 hours. Errors look like `{"detail": 
 | `GET /api/v1/hippo/people` | | Hippo admins: `{me, people: [{id, email, name, active, last_login_at, access, roles}], roles, families}` |
 | `POST /api/v1/hippo/people` | `{id?, email, name, active, access: read\|write\|admin\|null, roles: [{role, family?}]}` | Hippo admins: adds (no `id`) or updates a person, sets their level and **exactly** these roles, and returns the new listing. Refused if no active admin would be left (`409`). |
 
-## 10. Errors
+## 10. MongoDB: `/api/v1/mongo`
+
+REST over Hippo's MongoDB. Sign in with the OAuth token (`Authorization: Bearer <access_token>`, section 3) or the session cookie. Your Hippo level decides what you may do:
+
+| Level | May |
+|---|---|
+| read | list databases, collections and indexes; read documents (find, count, distinct, aggregate) |
+| write | also insert, replace, update and delete documents, in collections that already exist |
+| admin | also create, rename and drop collections and databases; create and drop indexes; aggregate with `$out` or `$merge`; run any database command |
+
+- **Extended JSON.** Documents go both ways as MongoDB Extended JSON (relaxed): `{"$oid": "..."}`, `{"$date": "2026-12-01T00:00:00Z"}`, `{"$numberDecimal": "1.50"}`. Plain numbers, strings, arrays and objects are themselves. Whatever comes out can go back in as it is: UUIDs come as `{"$binary": {..., "subType": "04"}}` (or `"03"` from older drivers), and `{"$uuid": "..."}` is accepted too.
+- **Document ids in paths.** `{id}` may hold `/`. By default (`id_type=auto`) it is an ObjectId when it is 24 hex digits, otherwise a string. Say what it is for anything else: `?id_type=string` (24 hex digits that are a string), `?id_type=number` (`/documents/42`), or `?id_type=json` for Extended JSON (`/documents/{"$numberLong":"7"}`, percent-encoded).
+- **MongoDB's own data.** The `admin`, `config` and `local` databases and `system.*` collections can only be reached with an admin's `command`.
+- **Limits.** Reads and changes stop after 60 s (`504`). A page holds at most 1000 documents and about 32 MB. `more: true` means there are more; page with `skip`, or filter on a sorted field. At most 8 calls run at once; past that, `503` with `Retry-After`.
+- **Aggregation below admin.** Read and write levels can't use `$out` or `$merge`. `$lookup`, `$graphLookup` and `$unionWith` must name a collection in the same database: `from` is a name, not `{db, coll}`.
+- **Change log.** Every change goes in `hippo.change_log` before it runs: who, `mongo insert 3`, `mongo update many` and so on, the namespace, and the filter, update or documents. Filters and updates go in whole; documents' contents are cut at 4000 characters after their `_id`s; passwords are blanked. A second row follows when the outcome says more (`mongo update many: 3 changed`, `...: changed nothing`) or when the change failed: then part of it may have happened, since a many-document update stops at the first document it can't change. The second row's statement names the first (`outcome of change_log #1234`). If the log can't be written, the call stops before its next step (`503`, saying which steps already ran). Admins' read-only commands (`ping`, `dbStats`, `find` ...) aren't logged. Say who and why with the headers `X-Hippo-Agent: <agent name>` (default `API`), `X-Hippo-Reason: <why>` and `X-Hippo-Books-Note: <the Books note>`. Percent-encode text that isn't plain ASCII.
+
+Paths start with `/api/v1/mongo`. Below, `…` stands for `/databases/{db}/collections/{coll}`.
+
+| Method and path | Body | Level | Returns |
+|---|---|---|---|
+| `GET /databases` | | read | `[{name, sizeOnDisk, empty}]` |
+| `DELETE /databases/{db}` | | admin | `{dropped}` |
+| `POST /databases/{db}/command` | a command, its name first: `{"collMod": "runs", "validator": {...}}` | admin | MongoDB's reply |
+| `GET /databases/{db}/collections` | | read | `[{name, type, options}]` |
+| `POST /databases/{db}/collections` | `{name, options?}`, options as for MongoDB's `create` (validator, capped, timeseries, viewOn + pipeline ...) | admin | `201 {created}`; `409` if it exists |
+| `PATCH …` | `{name, drop_target?}` | admin | `{renamed}` |
+| `DELETE …` | | admin | `{dropped}` |
+| `GET …/indexes` | | read | MongoDB's index list |
+| `POST …/indexes` | `{keys: {"code": 1}, options?: {unique, name, expireAfterSeconds, partialFilterExpression ...}}` | admin | `201 {created: <name>}` |
+| `DELETE …/indexes/{name}` | | admin | `{dropped}` |
+| `GET …/documents?filter=&projection=&sort=&skip=&limit=` | filter, projection and sort as JSON | read | `{documents, more}` |
+| `POST …/find` | `{filter?, projection?, sort?, skip?, limit?}` (limit 1–1000, default 100) | read | `{documents, more}` |
+| `POST …/count` | `{filter?}` | read | `{count}` |
+| `POST …/distinct` | `{key, filter?}` | read | `{values}` |
+| `POST …/aggregate` | `{pipeline, allow_disk_use?}` | read; `$out`/`$merge`: admin | `{documents, more}` |
+| `GET …/documents/{id}?id_type=` | | read | the document |
+| `POST …/documents` | a document, or an array of them. Nothing goes in if one holds a value MongoDB can't store. | write | `201 {inserted_id}` or `{inserted_ids}` |
+| `PUT …/documents/{id}?id_type=&upsert=` | the whole document | write | replaces it: `{_id, created: false}`. With `upsert=true`, adds it with that `_id` if there is none (`201`); without, `404`. |
+| `PATCH …/documents/{id}?id_type=` | `{"$set": ..., "$inc": ...}`; plain fields mean `$set`; an array is an update pipeline | write | `{matched, modified}` |
+| `DELETE …/documents/{id}?id_type=` | | write | `{deleted: 1}` |
+| `POST …/update` | `{filter, update, many?, upsert?, array_filters?}`; `filter` is required (`{}` means every document) | write | `{matched, modified, upserted_id}` |
+| `POST …/delete` | `{filter, many?}`; `filter` is required | write | `{deleted}` |
+
+```bash
+H="Authorization: Bearer $TOKEN"; J='Content-Type: application/json'
+curl -s -X POST "$HIPPO/api/v1/mongo/databases/plans/collections" -H "$H" -H "$J" -d '{"name": "runs"}'            # admin
+curl -s -X POST "$HIPPO/api/v1/mongo/databases/plans/collections/runs/documents" -H "$H" -H "$J" -H 'X-Hippo-Agent: Flow' \
+  -d '{"line": "L2", "started": {"$date": "2026-12-02T08:00:00Z"}, "qty": 40}'
+curl -s -G "$HIPPO/api/v1/mongo/databases/plans/collections/runs/documents" -H "$H" \
+  --data-urlencode 'filter={"line": "L2"}' --data-urlencode 'sort={"started": -1}'
+```
+
+## 11. Object store: `/api/v1/storage`
+
+One private, S3-compatible bucket (a Railway bucket). Sign-in is the same as for MongoDB:
+
+| Level | May |
+|---|---|
+| read | list objects, read their details, download them, get download links |
+| write | also upload, copy, move and delete objects; get upload links |
+| admin | also delete everything under a prefix; set the bucket's CORS rules |
+
+| Method and path | Body | Level | Returns |
+|---|---|---|---|
+| `GET /objects?prefix=&delimiter=&limit=&token=` | | read | `{objects: [{key, size, modified, etag}], folders, next}`, at most 1000 per page in key order. `delimiter=/` lists one folder level; pass `next` as `token` for the next page. |
+| `HEAD /objects/{key}` | | read | the object's headers |
+| `GET /objects/{key}` | | read | the file, always as an attachment |
+| `PUT /objects/{key}` | the file itself (`curl -T`), at most 100 MB (`413` past it, at once if `Content-Length` says so), arriving within 15 minutes (`408`); its `Content-Type` is kept | write | `{key, size, content_type, replaced}`: `201`, or `200` when it replaced a file at the key |
+| `DELETE /objects/{key}` | | write | `{deleted}`; `404` if there is none |
+| `POST /copy` | `{source, target, move?}` | write | `{copied}` or `{moved}`, and `replaced` |
+| `POST /delete` | `{keys: [...]}`, or `{prefix}` (admin) | write | `{deleted, failed}` |
+| `POST /presign` | `{key, method?: GET\|PUT, expires?, content_type?}`. `expires` is in seconds: 3600 by default, at most 86400 for GET and 3600 for PUT. | GET: read; PUT: write | `{url, method, expires_in, headers}` |
+| `GET /cors` | | read | `{rules}` |
+| `PUT /cors` | `{rules: [{AllowedOrigins, AllowedMethods, AllowedHeaders?, ExposeHeaders?, MaxAgeSeconds?}]}`; `[]` removes them | admin | `{rules}` |
+
+- **Keys.** A key goes in the path as it is, `/` included. Percent-encode spaces and other special characters.
+- **Big files: use links.** A presigned link goes straight to the bucket and needs no sign-in until it expires. Files sent with `PUT /objects` pass through Hippo, 100 MB at most. An upload link works only with the `headers` it came with: its `Content-Type` is signed in (`content_type`, or the type the key's extension implies). A browser uploading or downloading through links needs a CORS rule for its origin.
+- **Links outlive access.** A link keeps working until it expires, even after its person is switched off; only new bucket keys stop every link at once. So download links last a day at most and upload links an hour. Uploads made through a link are not logged one by one (getting the link is).
+- **Downloads.** A download, through Hippo or a link, is always an attachment, so an uploaded web page never opens as a page; through Hippo it also comes with a sandbox policy.
+- **Change log.** Every change goes in `hippo.change_log` before it runs: `storage put`, `storage replace` (with the old size and ETag), `storage delete 3` (every key), `storage copy`, `storage upload link`, `storage cors`. A change that fails, or deletes only some keys, gets a second row saying so. `X-Hippo-Agent`, `X-Hippo-Reason` and `X-Hippo-Books-Note` work as for MongoDB. Downloads and download links aren't logged.
+- **Busy.** At most 8 calls run at once (`503` with `Retry-After` past that). A download counts only while it reads from the bucket, and an upload only once its file has arrived, so a slow client holds nothing. At most 8 uploads may be arriving at once (`503` past that).
+- **No undo.** The bucket has no versioning and no backups, so a deleted or replaced object is gone.
+
+```bash
+curl -s -T report.pdf "$HIPPO/api/v1/storage/objects/reports/2026/report.pdf" -H "$H" -H 'Content-Type: application/pdf'
+curl -s "$HIPPO/api/v1/storage/objects?prefix=reports/&delimiter=/" -H "$H"
+curl -s -X POST "$HIPPO/api/v1/storage/presign" -H "$H" -H "$J" -d '{"key": "reports/2026/report.pdf", "expires": 86400}'
+```
+
+**Server settings.** These are Railway variables on the Hippo service. Without them, the API answers `503`.
+- `MONGO_URL`: a reference to the MongoDB service's `MONGO_URL`.
+- `AWS_ENDPOINT_URL`, `AWS_S3_BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_DEFAULT_REGION`: references to the bucket's `ENDPOINT`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` and `REGION`.
+
+## 12. Errors
 
 | HTTP | When |
 |---|---|
 | 401 | no token, an expired token, or the person was switched off |
 | 403 | missing role or level, or the agent is not in `hippo.writers` (`BT403`) |
-| 404 | unknown tab, sheet or tool, or a database rule says not found (`BT404`) |
-| 409 | a conflict in a database rule (`BT409`), or a duplicate person |
-| 422 | bad input, a check or unique violation, or another database rule (`BT4xx`) |
-| 503 | Hippo logins not set on the server (`HIPPO_*_URL`) |
+| 404 | unknown tab, sheet, tool, collection, document or object, or a database rule says not found (`BT404`) |
+| 409 | a conflict in a database rule (`BT409`), a duplicate person, a MongoDB duplicate key, or a collection that already exists |
+| 422 | bad input, a check or unique violation, or another database rule (`BT4xx`); for MongoDB, anything it refused |
+| 408 | an upload through Hippo took over 15 minutes to arrive (use an upload link) |
+| 413 | an upload through Hippo over 100 MB (use an upload link) |
+| 502 | the object store refused for its own reasons |
+| 503 | Hippo logins not set on the server (`HIPPO_*_URL`); MongoDB or the object store not set up or not reachable; or busy (8 calls already running, see `Retry-After`) |
+| 504 | MongoDB took longer than 60 s; if it was a change, part of it may have happened (the change log says what was tried) |
 
 In MCP, all of these come back as `isError: true` with the message text, not as HTTP errors. The exception is `401`, which happens before the tool runs.
