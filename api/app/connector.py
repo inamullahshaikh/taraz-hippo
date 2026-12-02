@@ -292,7 +292,9 @@ def agent_of(args):
 def tool_result(run, name, args):
     try:
         text = json.dumps(run(name, args), default=str)       # numeric, dates ... as text, exactly as Postgres has them
-        return {"content": [{"type": "text", "text": text}], "structuredContent": json.loads(text)}
+        data = json.loads(text)                               # MCP wants an object here: a list comes wrapped
+        return {"content": [{"type": "text", "text": text}],
+                "structuredContent": data if isinstance(data, dict) else {"result": data}}
     except HTTPException as e:
         d = e.detail
         msg = d.get("message") if isinstance(d, dict) else str(d)

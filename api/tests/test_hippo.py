@@ -54,7 +54,7 @@ def test_levels_preview_confirm_and_log(client):
     admin, writer = token(client, "admin@taraz.tech"), token(client, "writer@taraz.tech")
     reader, guest = token(client, "reader@taraz.tech"), token(client, "guest@partner.org")
     assert rpc(client, admin, "initialize", {"protocolVersion": "2025-06-18"})["serverInfo"]["name"] == "Hippo"
-    assert {t["name"] for t in rpc(client, admin, "tools/list")["tools"]} == {"query", "run_sql"}
+    assert {t["name"] for t in rpc(client, admin, "tools/list")["tools"]} == {"query", "run_sql", "mongo", "storage"}
 
     # no Hippo level: nothing; read: reads only, one statement at a time
     assert tool(client, guest, "query", sql="SELECT 1")["isError"]

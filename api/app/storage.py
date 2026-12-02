@@ -8,6 +8,8 @@ Hippo's own address. Links (presign) go straight to the bucket and cost Hippo no
 Every change goes in hippo.change_log under the person (hippo.changed).
 """
 import asyncio
+import base64
+import io
 import json
 import logging
 import mimetypes
@@ -28,7 +30,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .hippo import ADMIN, READ, WRITE, busy_limited, changed, need
+from . import connector
+from .hippo import ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, need, pick, run_tool
 from .settings import S
 
 router = APIRouter(prefix="/api/v1/storage", route_class=busy_limited("The object store", 8))
@@ -314,3 +317,109 @@ def error(request, e):
 
 
 ERRORS = (ClientError, BotoCoreError, Boto3Error)
+
+
+# The Hippo connector's storage tool: the same code, levels and change log as the REST API ------------------
+
+MAX_INLINE = 1 << 20     # a file read or written inside a tool call; bigger ones go through links
+
+
+def info(me, n, a):
+    o = head(arg(a, "key"))
+    return {"key": a["key"], "size": o["ContentLength"], "content_type": o.get("ContentType"),
+            "etag": o["ETag"].strip('"'), "modified": o["LastModified"]}
+
+
+def read_inline(me, n, a):
+    key = valid(arg(a, "key"))
+    o = s3().get_object(Bucket=S.S3_BUCKET, Key=key)
+    with o["Body"] as body:
+        if o["ContentLength"] > MAX_INLINE:
+            raise HTTPException(422, "Over 1 MB: get a download link (action link) instead")
+        data = body.read()
+    try:
+        return {"key": key, "size": len(data), "content_type": o.get("ContentType"), "text": data.decode("utf-8")}
+    except UnicodeDecodeError:
+        return {"key": key, "size": len(data), "content_type": o.get("ContentType"),
+                "base64": base64.b64encode(data).decode()}
+
+
+def write_inline(me, n, a):
+    key = valid(arg(a, "key"))
+    if a.get("text") is not None:
+        data = str(a["text"]).encode("utf-8")
+    elif a.get("base64"):
+        data = base64.b64decode(a["base64"], validate=True)
+    else:
+        raise HTTPException(422, "Give the file as text or base64")
+    if len(data) > MAX_INLINE:
+        raise HTTPException(422, "Over 1 MB: upload it through a link (action link, method PUT)")
+    ctype = a.get("content_type") or mimetypes.guess_type(key)[0] or (
+        "text/plain; charset=utf-8" if a.get("text") is not None else "application/octet-stream")
+    replaced = put(me, n, key, io.BytesIO(data), len(data), ctype)
+    return {"key": key, "size": len(data), "content_type": ctype, "replaced": replaced}
+
+
+def delete_tool(me, n, a):
+    if sum(bool(a.get(k)) for k in ("key", "keys", "prefix")) != 1:     # prefix is list's argument too: never a guess
+        raise HTTPException(422, "Give one of key, keys or prefix")
+    if a.get("key"):
+        return delete(a["key"], n, me=me)
+    return delete_many(Remove(**pick(a, "keys", "prefix")), n, me=me)
+
+
+def cors_tool(me, n, a):
+    if "rules" not in a:
+        return cors(me=me)
+    need(me, "admin")
+    return set_cors(Cors(rules=a["rules"]), n, me=me)
+
+
+ACTIONS = {    # name: (level, run(me, notes, args), changes(args) for a read-level action that may change something)
+    "list": ("read", lambda me, n, a: list_objects(a.get("prefix") or "", a.get("delimiter") or "",
+                                                   min(max(int(a.get("limit") or 1000), 1), 1000), a.get("token") or "",
+                                                   me=me), None),
+    "info": ("read", info, None),
+    "read": ("read", read_inline, None),
+    "link": ("read", lambda me, n, a: presign(Link(**pick(a, "key", "method", "expires", "content_type")), n, me=me),
+             lambda a: a.get("method") == "PUT"),
+    "write": ("write", write_inline, None),
+    "copy": ("write", lambda me, n, a: copy(Copy(source=arg(a, "source"), target=arg(a, "target"),
+                                                 move=bool(a.get("move"))), n, me=me), None),
+    "delete": ("write", delete_tool, None),
+    "cors": ("read", cors_tool, lambda a: "rules" in a),
+}
+
+TOOL = {"name": "storage", "description": (
+    "Files in Hippo's object store (a private bucket), by your Hippo level. read: list, info, read (up to 1 MB, as "
+    "text or base64), link (method GET: a download link, a day at most). write: also write (up to 1 MB, from text "
+    "or base64), copy (move: true to move), delete (key, or keys), link (method PUT: an upload link, an hour at "
+    "most; the uploader sends the headers it gives). admin: also delete a whole prefix and cors (rules sets them). "
+    "Bigger files go through links. Changes are saved at once: they name the agent and go in hippo.change_log."),
+    "inputSchema": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": list(ACTIONS)},
+        "key": {"type": "string", "description": "the file's key, e.g. reports/2026/q4.pdf"},
+        "prefix": {"type": "string", "description": "list: only keys starting with it; delete: everything under it (admins)"},
+        "delimiter": {"type": "string", "description": "list: \"/\" to list one folder level"},
+        "limit": {"type": "integer"}, "token": {"type": "string", "description": "list: next, from the page before"},
+        "text": {"type": "string", "description": "write: the file's content as text"},
+        "base64": {"type": "string", "description": "write: the file's content as base64"},
+        "content_type": {"type": "string"},
+        "method": {"type": "string", "enum": ["GET", "PUT"]},
+        "expires": {"type": "integer", "description": "link: seconds"},
+        "source": {"type": "string"}, "target": {"type": "string"}, "move": {"type": "boolean"},
+        "keys": {"type": "array", "items": {"type": "string"}, "description": "delete: several keys"},
+        "rules": {"type": "array", "items": {"type": "object"}, "description": "cors: the new rules ([] removes them)"},
+        "reason": {"type": "string", "description": "Why, in one sentence: it goes in the change log"},
+        "books_note": {"type": "string", "description": "The Books note that records the decision, if there is one"},
+        **connector.AGENT},
+        "required": ["action"]}}
+BUSY = Busy("The object store", 4)
+
+
+def tool(me, args):
+    return run_tool(me, args, ACTIONS, BUSY, ERRORS, error)
+
+
+TOOLS.append(TOOL)
+MORE_TOOLS["storage"] = tool

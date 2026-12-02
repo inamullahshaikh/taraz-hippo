@@ -13,7 +13,7 @@ Both run the same code, so both answer every endpoint below. Each has its own `S
 
 | Path | What it is | Auth |
 |---|---|---|
-| `/hippo/mcp` | **Hippo connector** (MCP): SQL over the whole database | OAuth bearer token |
+| `/hippo/mcp` | **Hippo connector** (MCP): SQL over the whole database, MongoDB and the object store | OAuth bearer token |
 | `/mcp` | **BOMTree connector** (MCP): BOMTree as Google-Sheets-shaped tabs, plus SQL | OAuth bearer token |
 | `/oauth/*`, `/.well-known/*` | OAuth 2.1 server for both connectors | none |
 | `/api/v1/mongo/...` | **MongoDB** REST API (section 10) | OAuth bearer token or session cookie |
@@ -28,7 +28,7 @@ The files `routers/catalog.py`, `ops.py`, `parts.py`, `versions.py`, `work.py` a
 ## 2. Ways in
 
 1. **MCP + OAuth** (recommended). A person signs in once with Google (or Microsoft) and the client then acts as that person, with that person's rights. Any MCP client that supports remote HTTP servers with OAuth works.
-2. **REST with a session cookie.** Only usable from a browser on the same site (the cookie is `SameSite=Lax`). It's meant for Hippo's own pages. The MongoDB and object store APIs (sections 10 and 11) also take the OAuth bearer token from section 3, so apps and scripts that sign in themselves can use them. Agents that reach Hippo only through a connector (claude.ai, the Buzz app hub) can't: they call MCP tools, and there are no tools for these yet.
+2. **REST with a session cookie.** Only usable from a browser on the same site (the cookie is `SameSite=Lax`). It's meant for Hippo's own pages. The MongoDB and object store APIs (sections 10 and 11) also take the OAuth bearer token from section 3, so apps and scripts that sign in themselves can use them. Agents that reach Hippo through the Hippo connector use its `mongo` and `storage` tools instead (section 5).
 3. **A dedicated Postgres login.** For machine-to-machine work with no person, such as the Buzz archiver (`buzz_archiver`, file 9). The database owner creates the login and grants it a schema. There are no API keys.
 
 ## 3. Sign-in (OAuth 2.1)
@@ -87,7 +87,7 @@ The reply is `{"access_token", "token_type": "Bearer", "expires_in": 3600, "scop
 - JSON-RPC 2.0 over `POST`, with header `Authorization: Bearer <access_token>`. Replies are plain JSON: no SSE stream, no `Mcp-Session-Id`, so each call stands alone. `GET` returns `405`.
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`. A notification (no `id`) gets `202`. A batch (JSON array) gets an array back. Any other method gets error `-32601`.
 - Protocol versions: `2025-11-25` (the default), `2025-06-18`, `2025-03-26`, `2024-11-05`. The server echoes the version the client asks for if it knows it.
-- A tool result looks like `{"content": [{"type": "text", "text": "<json>"}], "structuredContent": {...}}`. Numbers and dates arrive as text, exactly as Postgres has them. A failure is `{"content": [{"type": "text", "text": "<message>"}], "isError": true}` inside a normal JSON-RPC result.
+- A tool result looks like `{"content": [{"type": "text", "text": "<json>"}], "structuredContent": {...}}`. A result that is a list comes as `{"result": [...]}` in `structuredContent`. Numbers and dates arrive as text, exactly as Postgres has them. A failure is `{"content": [{"type": "text", "text": "<message>"}], "isError": true}` inside a normal JSON-RPC result.
 - Tools have no `readOnlyHint`. When a hub asks which tools are read-only, the answer is `query` (Hippo), or `list_tabs`, `get_values` and `query` (BOMTree).
 
 ```bash
@@ -134,12 +134,29 @@ Changes data or structure with one statement.
 - **Confirm:** the change is saved and a row goes into `hippo.change_log` (person, agent, statement, reason, Books note). Reply: `{..., saved: true}`.
 - Because a preview returns rows, admins read `buzz` with an unconfirmed `run_sql`.
 
-**Both tools:**
+**Both SQL tools:**
 - One statement per call. A second statement after `;` is refused by Postgres (prepared statement).
 - No transaction commands (`BEGIN`, `COMMIT`, `SET`, `LOCK`, ...): each call is one transaction.
 - Timeouts: `statement_timeout` 60 s, `lock_timeout` 2 s, connect timeout 5 s.
 - Each level's login is limited to 20 connections.
 - Always write `schema.table` (no search path is set).
+
+### `mongo` and `storage`
+MongoDB (section 10) and the object store (section 11) for connector clients. Each call names an `action`. It runs the REST API's own code, with the same levels, limits and change log.
+
+| Tool | read | write adds | admin adds |
+|---|---|---|---|
+| `mongo` | `databases`, `collections`, `indexes`, `find`, `get`, `count`, `distinct`, `aggregate` | `insert`, `replace`, `update`, `delete` | `create_collection`, `rename_collection`, `drop_collection`, `drop_database`, `create_index`, `drop_index`, `command`; `aggregate` with `$out`/`$merge` |
+| `storage` | `list`, `info`, `read`, `link` (GET), `cors` (read) | `write`, `copy` (`move: true` moves), `delete` (`key` or `keys`), `link` (`method: PUT`) | `delete` with `prefix`; `cors` with `rules` |
+
+- **Arguments** are named as in the REST bodies: `db`, `collection`, `filter`, `projection`, `sort`, `skip`, `limit`, `id`, `document`, `update`, `many`, `upsert`, `pipeline`, `key`, `name`, `options`, `keys`, `command`; for `storage`: `key`, `prefix`, `delimiter`, `text` or `base64`, `content_type`, `method`, `expires`, `source`, `target`, `move`, `keys`, `rules`. `tools/list` describes each one.
+- **`id`** (`get`, `replace`) is the `_id` as Extended JSON, of any type: `42`, `"abc"`, `{"$oid": "..."}`.
+- **Changes** must name the `agent`, as `run_sql`'s do, and may give `reason` and `books_note`. They are saved at once, with no preview: MongoDB and the bucket can't undo.
+- **Files in a call** (`read`, `write`) are at most 1 MB: as `text`, or `base64` when they aren't UTF-8 text. Bigger files go through `link`.
+- **Pages:** `find` and `aggregate` give at most 1000 documents and about 1 MB a call (`more: true`: page on with `skip`).
+- **`storage` `delete`** takes exactly one of `key`, `keys` or `prefix`.
+- **A partly done insert** says how many documents went in before it stopped, so a retry can leave them out.
+- **Busy:** each tool runs at most 4 calls at once; past that it answers busy.
 
 ## 6. BOMTree connector: `/mcp`
 

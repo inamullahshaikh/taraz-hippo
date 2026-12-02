@@ -8,14 +8,17 @@
 Every change made here goes to hippo.change_log; structure changes made any other way get there by an event trigger.
 """
 import asyncio
+import json
 import logging
+import threading
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import unquote
+from types import SimpleNamespace
+from urllib.parse import quote, unquote
 
 import psycopg
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from psycopg.rows import dict_row
 from pydantic import BaseModel
@@ -69,7 +72,9 @@ INFO = {"name": "Hippo", "instructions": (
     "change names the agent making it (agent). hippo.writers lists which agents may change a schema's tables; a "
     "schema not listed there is open to all. After adding a table to a listed schema, run "
     "SELECT hippo.guard_schema('<schema>'). Change bomtree tables with ALTER TABLE; never drop and re-create them, "
-    "because the BOMTree app's rights and audit triggers are on the existing tables.")}
+    "because the BOMTree app's rights and audit triggers are on the existing tables. MongoDB documents are reached "
+    "with the mongo tool and files in the object store with the storage tool, by the same levels; their changes "
+    "are saved at once (no preview) and go in hippo.change_log too.")}
 
 TOOLS = [
     {"name": "query", "description": "Runs one read-only SQL statement on Hippo and returns at most 500 rows. "
@@ -88,6 +93,63 @@ TOOLS = [
          **connector.AGENT},
          "required": ["sql", "reason", "agent"]}},
 ]
+# More tools, name -> run(me, args): mongo.py and storage.py add theirs (and their entries in TOOLS) when imported
+MORE_TOOLS = {}
+
+
+class Notes:
+    """For a connector tool's change: the X-Hippo-* headers changed() reads from a REST request."""
+    def __init__(self, agent, reason=None, books_note=None):
+        self.headers = {k: quote(str(v)) for k, v in (("x-hippo-agent", agent), ("x-hippo-reason", reason),
+                                                      ("x-hippo-books-note", books_note)) if v}
+
+
+class Busy:
+    """The connector's own limit for the mongo and storage tools: its calls run on worker threads, so the REST
+    APIs' limit (busy_limited, on the event loop) can't count them. Past it, the tool answers busy at once."""
+    def __init__(self, name, at_once):
+        self.name, self.slots = name, threading.BoundedSemaphore(at_once)
+
+    def __enter__(self):
+        if not self.slots.acquire(blocking=False):
+            raise HTTPException(503, f"{self.name} is busy: too many calls at once. Try again in a few seconds.")
+
+    def __exit__(self, *exc):
+        self.slots.release()
+
+
+def run_tool(me, args, actions, busy, errors, error):
+    """One action of a connector tool (mongo, storage). actions: name -> (level, run, changes); run(me, notes, args)
+    is the REST API's own code. A change (level write or admin, or changes(args) true) must name its agent, as
+    run_sql's do. The answer is plain JSON; MongoDB's and the bucket's refusals (errors, put in words by error)
+    come as the REST API says them."""
+    action = args.get("action")
+    if action not in actions:
+        raise HTTPException(422, f"Unknown action {action!r}: one of {', '.join(actions)}")
+    level, run, changes = actions[action]
+    need(me, level)
+    agent = connector.agent_of(args) if level != "read" or (changes and changes(args)) else args.get("agent")
+    with busy:
+        try:
+            out = run(me, Notes(agent, args.get("reason"), args.get("books_note")), args)
+        except errors as e:
+            r = error(SimpleNamespace(method="MCP", url=SimpleNamespace(path=f"/hippo/mcp {action}")), e)
+            d = json.loads(r.body)          # a partly done insert says how many went in, so a retry can skip them
+            raise HTTPException(r.status_code, d["detail"] + (
+                f" ({d['inserted']} went in before it stopped: don't send those again)" if d.get("inserted") else "")) from None
+        except (TypeError, ValueError, ArithmeticError) as e:     # what PyMongo and bson say of the input
+            raise HTTPException(422, str(e)) from None
+    return json.loads(out.body) if isinstance(out, Response) else out
+
+
+def arg(args, name):
+    if args.get(name) in (None, ""):
+        raise HTTPException(422, f"Give {name}")
+    return args[name]
+
+
+def pick(args, *names):
+    return {n: args[n] for n in names if args.get(n) is not None}
 
 
 @router.get("/.well-known/oauth-protected-resource/hippo/mcp")
@@ -239,6 +301,8 @@ def changed(me, request):
 
 def call(uid, name, args):
     me = person(uid)
+    if name in MORE_TOOLS:
+        return MORE_TOOLS[name](me, args)
     if name == "query":
         need(me, "read")
         with connect("read") as conn, conn.transaction():

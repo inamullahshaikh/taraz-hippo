@@ -178,3 +178,43 @@ def test_links_cors_and_big_files(api):
     finally:
         S.HIPPO_WRITE_URL = url
     assert api("reader", "HEAD", OBJ + "unlogged.txt").status_code == 404 and api("reader", "HEAD", OBJ + "big.bin").status_code == 200
+
+
+def test_the_connector_tool(api, client):
+    """The Hippo connector's storage tool: the same calls, levels and change log; changes name their agent."""
+    from test_hippo import rpc, token
+    admin, writer, reader = (token(client, f"{who}@taraz.tech") for who in ("admin", "writer", "reader"))
+
+    def storage(tok, **args):
+        r = rpc(client, tok, "tools/call", {"name": "storage", "arguments": args})
+        return (False, r["structuredContent"]) if not r.get("isError") else (True, r["content"][0]["text"])
+
+    assert storage(reader, action="write", key="tool/a.txt", text="hello", agent="Flow")[0] is True    # read level
+    err, text = storage(writer, action="write", key="tool/a.txt", text="hello")                         # no agent
+    assert err and "agent" in text
+    err, out = storage(writer, action="write", key="tool/a.txt", text="hello", agent="Flow", reason="a note")
+    assert not err and out == {"key": "tool/a.txt", "size": 5, "content_type": "text/plain", "replaced": False}
+    assert last_log() == ("writer@taraz.tech", "storage put", "tool/a.txt", "5 bytes, text/plain", "Flow")
+    assert storage(reader, action="read", key="tool/a.txt")[1]["text"] == "hello"
+    assert storage(writer, action="write", key="tool/b.bin", base64="AAEC/w==", agent="Flow")[1]["size"] == 4
+    assert storage(reader, action="read", key="tool/b.bin")[1]["base64"] == "AAEC/w=="
+    assert storage(reader, action="info", key="tool/a.txt")[1]["size"] == 5
+    assert [o["key"] for o in storage(reader, action="list", prefix="tool/")[1]["objects"]] == ["tool/a.txt", "tool/b.bin"]
+    assert storage(reader, action="read", key="big.bin")[0] is True                                    # over 1 MB: a link
+    err, out = storage(reader, action="link", key="tool/a.txt")
+    assert not err and httpx.get(out["url"]).content == b"hello"
+    assert storage(reader, action="link", key="tool/up.txt", method="PUT", agent="Flow")[0] is True    # read level
+    assert storage(writer, action="link", key="tool/up.txt", method="PUT")[0] is True                   # no agent
+    err, out = storage(writer, action="link", key="tool/up.txt", method="PUT", agent="Flow")
+    assert not err and out["headers"] == {"Content-Type": "text/plain"}
+    assert storage(writer, action="copy", source="tool/a.txt", target="tool/c.txt", agent="Flow")[1] == {
+        "copied": "tool/c.txt", "replaced": False}
+    assert storage(writer, action="delete", key="tool/c.txt", agent="Flow")[1] == {"deleted": "tool/c.txt"}
+    assert storage(writer, action="delete", prefix="tool/", agent="Flow")[0] is True                   # a folder: admins
+    err, text = storage(admin, action="delete", key="tool/a.txt", prefix="tool/", agent="Claude")      # which one?
+    assert err and "one of key, keys or prefix" in text and storage(reader, action="info", key="tool/b.bin")[0] is False
+    assert storage(admin, action="delete", prefix="tool/", agent="Claude")[1] == {"deleted": 2, "failed": []}
+    assert storage(reader, action="cors")[1] == {"rules": []}
+    assert storage(writer, action="cors", rules=[], agent="Flow")[0] is True                           # admins
+    assert storage(admin, action="cors", rules=[], agent="Claude")[1] == {"rules": []}
+    assert storage(reader, action="nope")[0] is True

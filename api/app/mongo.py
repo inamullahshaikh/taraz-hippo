@@ -28,13 +28,15 @@ from pydantic import BaseModel, Field
 from pymongo.errors import (BulkWriteError, CollectionInvalid, ConfigurationError, ConnectionFailure, PyMongoError,
                             ServerSelectionTimeoutError)
 
-from .hippo import ADMIN, READ, WRITE, busy_limited, changed
+from . import connector
+from .hippo import ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, pick, run_tool
 from .settings import S
 
 log = logging.getLogger("bomtree")
 RESERVED = ("admin", "config", "local")
 MAX_DOCS = 1000
 MAX_BYTES = 32 << 20
+TOOL_BYTES = 1 << 20     # a connector tool's page: a model takes far less than a REST client
 MAX_MS = 60_000
 DB = "/databases/{db}"
 COLL = DB + "/collections/{coll}"
@@ -104,13 +106,14 @@ def out(value, status=200):
     return Response(json_util.dumps(value, json_options=JSON), status, media_type="application/json")
 
 
-def page(cursor, n):
-    """{"documents": [...], "more": ...}: at most n documents and about MAX_BYTES of JSON, so no reply can fill
-    Hippo's memory (one pipeline can make gigabytes); more is true when the rest was left out."""
-    parts, size, more = [], 0, False
+def page(cursor, n, cap=None):
+    """{"documents": [...], "more": ...}: at most n documents and about cap bytes of JSON (MAX_BYTES; a connector
+    tool's, TOOL_BYTES), so no reply can fill Hippo's memory (one pipeline can make gigabytes); more is true when
+    the rest was left out."""
+    parts, size, more, cap = [], 0, False, cap or MAX_BYTES
     with cursor:
         for d in cursor:
-            if len(parts) == n or size > MAX_BYTES:
+            if len(parts) == n or size > cap:
                 more = True
                 break
             parts.append(json_util.dumps(d, json_options=JSON))
@@ -302,10 +305,10 @@ class Find(BaseModel):
     limit: int = Field(100, ge=1, le=MAX_DOCS)
 
 
-def find(db, coll, f: Find):
+def find(db, coll, f: Find, cap=None):
     sort = a_document(ejson(f.sort), "sort") if f.sort else None
     return page(collection(db, coll).find(ejson(f.filter), ejson(f.projection), skip=f.skip, limit=f.limit + 1,
-                                          sort=list(sort.items()) if sort else None, max_time_ms=MAX_MS), f.limit)
+                                          sort=list(sort.items()) if sort else None, max_time_ms=MAX_MS), f.limit, cap)
 
 
 @router.get(COLL + "/documents")
@@ -382,6 +385,10 @@ def check_pipeline(pipeline):
 def aggregate(db: str, coll: str, body: Aggregate, request: Request, me=READ):
     """Read pipelines give at most 1000 documents (and about 32 MB). Admins' pipelines may end in $out or $merge,
     which is logged."""
+    return aggregated(db, coll, body, request, me)
+
+
+def aggregated(db, coll, body: Aggregate, request, me, cap=None):
     c, pipeline = collection(db, coll), ejson(body.pipeline)
     if me["level"] != "admin":
         check_pipeline(pipeline)
@@ -392,7 +399,7 @@ def aggregate(db: str, coll: str, body: Aggregate, request: Request, me=READ):
             changes(f"mongo aggregate {writes[0]}", f"{db}.{coll}", brief(pipeline))
             c.aggregate(pipeline, **kw).close()
         return out({"documents": [], "more": False})
-    return page(c.aggregate(pipeline, batchSize=MAX_DOCS + 1, **kw), MAX_DOCS)
+    return page(c.aggregate(pipeline, batchSize=MAX_DOCS + 1, **kw), MAX_DOCS, cap)
 
 
 # Changing documents --------------------------------------------------------------------------
@@ -545,3 +552,86 @@ def error(request, e):
 
 
 ERRORS = (PyMongoError, BSONError)
+
+
+# The Hippo connector's mongo tool: the same code, levels and change log as the REST API --------------------
+
+def db_coll(a):
+    return arg(a, "db"), arg(a, "collection")
+
+
+def writes(a):
+    return any(isinstance(s, dict) and {"$out", "$merge"} & s.keys() for s in a.get("pipeline") or [])
+
+
+ACTIONS = {    # name: (level, run(me, notes, args), changes(args) for a read-level action that may change something)
+    "databases": ("read", lambda me, n, a: databases(me=me), None),
+    "collections": ("read", lambda me, n, a: collections(arg(a, "db"), me=me), None),
+    "indexes": ("read", lambda me, n, a: indexes(*db_coll(a), me=me), None),
+    "find": ("read", lambda me, n, a: find(
+        *db_coll(a), Find(**pick(a, "filter", "projection", "sort", "skip", "limit")), TOOL_BYTES), None),
+    "get": ("read", lambda me, n, a: get_document(*db_coll(a), json.dumps(arg(a, "id")), "json", me=me), None),
+    "count": ("read", lambda me, n, a: count_documents(*db_coll(a), Count(**pick(a, "filter")), me=me), None),
+    "distinct": ("read", lambda me, n, a: distinct(*db_coll(a), Distinct(key=arg(a, "key"), **pick(a, "filter")),
+                                                   me=me), None),
+    "aggregate": ("read", lambda me, n, a: aggregated(
+        *db_coll(a), Aggregate(pipeline=arg(a, "pipeline"), **pick(a, "allow_disk_use")), n, me, TOOL_BYTES), writes),
+    "insert": ("write", lambda me, n, a: insert_documents(*db_coll(a), n, arg(a, "document"), me=me), None),
+    "replace": ("write", lambda me, n, a: replace_document(
+        *db_coll(a), json.dumps(arg(a, "id")), n, arg(a, "document"), "json", bool(a.get("upsert")), me=me), None),
+    "update": ("write", lambda me, n, a: update_documents(
+        *db_coll(a), Update(**pick(a, "filter", "update", "many", "upsert", "array_filters")), n, me=me), None),
+    "delete": ("write", lambda me, n, a: delete_documents(*db_coll(a), Delete(**pick(a, "filter", "many")), n,
+                                                          me=me), None),
+    "create_collection": ("admin", lambda me, n, a: create_collection(
+        arg(a, "db"), NewCollection(name=arg(a, "name"), **pick(a, "options")), n, me=me), None),
+    "rename_collection": ("admin", lambda me, n, a: rename_collection(
+        *db_coll(a), Rename(name=arg(a, "name"), **pick(a, "drop_target")), n, me=me), None),
+    "drop_collection": ("admin", lambda me, n, a: drop_collection(*db_coll(a), n, me=me), None),
+    "drop_database": ("admin", lambda me, n, a: drop_database(arg(a, "db"), n, me=me), None),
+    "create_index": ("admin", lambda me, n, a: create_index(
+        *db_coll(a), NewIndex(keys=arg(a, "keys"), **pick(a, "options")), n, me=me), None),
+    "drop_index": ("admin", lambda me, n, a: drop_index(*db_coll(a), arg(a, "name"), n, me=me), None),
+    "command": ("admin", lambda me, n, a: command(arg(a, "db"), n, arg(a, "command"), me=me), None),
+}
+
+TOOL = {"name": "mongo", "description": (
+    "MongoDB in Hippo, by your Hippo level. read: databases, collections, indexes, find, get, count, distinct, "
+    "aggregate. write: also insert, replace, update, delete, in collections that exist. admin: also "
+    "create_collection, rename_collection, drop_collection, drop_database, create_index, drop_index, and command "
+    "(any MongoDB command, on any database). Values are MongoDB Extended JSON: {\"$oid\": \"...\"}, "
+    "{\"$date\": \"2026-12-01T00:00:00Z\"}. Changes are saved at once, with no preview: they name the agent and go "
+    "in hippo.change_log. find and aggregate give at most 1000 documents and about 1 MB a call; more: true means "
+    "there are more (page with skip and limit)."),
+    "inputSchema": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": list(ACTIONS)},
+        "db": {"type": "string"}, "collection": {"type": "string"},
+        "filter": {"type": "object", "description": "find, count, distinct; update and delete need it ({} = every document)"},
+        "projection": {"type": "object"}, "sort": {"type": "object", "description": "{\"field\": 1 or -1}"},
+        "skip": {"type": "integer"}, "limit": {"type": "integer", "description": "find: 1-1000, 100 if left out"},
+        "id": {"description": "get, replace: the document's _id as Extended JSON ({\"$oid\": \"...\"} for an ObjectId)"},
+        "document": {"description": "insert: a document or a list of them; replace: the whole new document"},
+        "update": {"description": "update: {\"$set\": {...}, \"$inc\": {...}}, plain fields (meaning $set), or a pipeline"},
+        "many": {"type": "boolean", "description": "update, delete: every match, not just the first"},
+        "upsert": {"type": "boolean", "description": "update, replace: add it when nothing matches"},
+        "array_filters": {"type": "array"},
+        "key": {"type": "string", "description": "distinct: the field"},
+        "pipeline": {"type": "array", "description": "aggregate: the stages ($out and $merge: admins)"},
+        "name": {"type": "string", "description": "create_collection, rename_collection: the (new) name; drop_index: the index's"},
+        "options": {"type": "object", "description": "create_collection: MongoDB's create options; create_index: unique, name ..."},
+        "keys": {"type": "object", "description": "create_index: {\"field\": 1}"},
+        "drop_target": {"type": "boolean", "description": "rename_collection: replace a collection already at the name"},
+        "command": {"type": "object", "description": "command: the command document, its name first"},
+        "reason": {"type": "string", "description": "Why, in one sentence: it goes in the change log"},
+        "books_note": {"type": "string", "description": "The Books note that records the decision, if there is one"},
+        **connector.AGENT},
+        "required": ["action"]}}
+BUSY = Busy("MongoDB", 4)
+
+
+def tool(me, args):
+    return run_tool(me, args, ACTIONS, BUSY, ERRORS, error)
+
+
+TOOLS.append(TOOL)
+MORE_TOOLS["mongo"] = tool

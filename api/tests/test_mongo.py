@@ -321,6 +321,57 @@ def test_the_log_row_comes_first(api):
     assert (command, outcome, says) == ("mongo update many", "mongo update many: 3 changed", f"outcome of change_log #{tried}")
 
 
+def test_the_connector_tool(api, client):
+    """The Hippo connector's mongo tool: the same calls, levels and change log; changes name their agent."""
+    from test_hippo import rpc, token
+    admin, writer, reader = (token(client, f"{who}@taraz.tech") for who in ("admin", "writer", "reader"))
+
+    def mongo(tok, **args):
+        r = rpc(client, tok, "tools/call", {"name": "mongo", "arguments": args})
+        return (False, r["structuredContent"]) if not r.get("isError") else (True, r["content"][0]["text"])
+
+    at = {"db": "hippo_tools", "collection": "notes"}
+    assert mongo(admin, action="create_collection", db="hippo_tools", name="notes", agent="Claude")[0] is False
+    assert mongo(reader, action="insert", document={"_id": 1}, agent="Claude", **at)[0] is True        # read level
+    err, text = mongo(writer, action="insert", document={"_id": 1}, **at)                              # no agent
+    assert err and "agent" in text
+    err, out = mongo(writer, action="insert", document={"_id": 1, "t": "x", "at": {"$date": "2026-12-02T00:00:00Z"}},
+                     agent="Flow", reason="first note", **at)
+    assert not err and out == {"inserted_id": 1}
+    assert last_log()[1:] == ("mongo insert 1", "hippo_tools.notes", last_log()[3], "first note", "Flow")
+    assert mongo(reader, action="find", filter={"t": "x"}, **at)[1]["documents"] == [
+        {"_id": 1, "t": "x", "at": {"$date": "2026-12-02T00:00:00Z"}}]
+    assert mongo(reader, action="get", id=1, **at)[1]["t"] == "x"
+    assert mongo(reader, action="count", **at)[1] == {"count": 1}
+    assert mongo(writer, action="update", filter={"_id": 1}, update={"t": "y"}, agent="Flow", **at)[1]["modified"] == 1
+    assert mongo(writer, action="replace", id=1, document={"t": "z"}, agent="Flow", **at)[1] == {"_id": 1, "created": False}
+    err, text = mongo(writer, action="aggregate", pipeline=[{"$out": "copy"}], agent="Flow", **at)
+    assert err and "admins only" in text
+    assert mongo(reader, action="aggregate", pipeline=[{"$group": {"_id": "$t"}}], **at)[1]["documents"] == [{"_id": "z"}]
+    assert mongo(writer, action="drop_collection", agent="Flow", **at)[0] is True                      # admins
+    assert mongo(reader, action="nope", **at)[0] is True
+    err, text = mongo(reader, action="find", db="admin", collection="system.users")
+    assert err and "MongoDB's own" in text
+    assert mongo(writer, action="delete", filter={}, many=True, agent="Flow", **at)[1] == {"deleted": 1}
+    # a list comes as an object (MCP clients refuse anything else)
+    assert "hippo_tools" in [d["name"] for d in mongo(reader, action="databases")[1]["result"]]
+    # a partly done insert says how many went in, so a retry can leave them out
+    mongo(admin, action="create_collection", db="hippo_tools", name="ints",
+          options={"validator": {"n": {"$type": "int"}}}, agent="Claude")
+    err, text = mongo(writer, action="insert", document=[{"n": 1}, {"n": 2}, {"n": "three"}, {"n": 4}], agent="Flow",
+                      db="hippo_tools", collection="ints")
+    assert err and "2 went in before it stopped" in text
+    # a tool's page stops near TOOL_BYTES (a model takes far less than a REST client)
+    from app import mongo as m
+    saved, m.TOOL_BYTES = m.TOOL_BYTES, 10
+    try:
+        r = mongo(reader, action="find", db="hippo_tools", collection="ints")[1]
+        assert len(r["documents"]) == 1 and r["more"] is True
+    finally:
+        m.TOOL_BYTES = saved
+    assert mongo(admin, action="drop_database", db="hippo_tools", agent="Claude")[1] == {"dropped": "hippo_tools"}
+
+
 def test_not_set_up_or_unreachable(api):
     from app import mongo
     from app.settings import S

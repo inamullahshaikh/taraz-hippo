@@ -12,3 +12,5 @@ __pycache__/
 api/app/static/bomtree.html
 api/app/static/tos-launcher.js
 today-dry-run-report.md
+# Planning doc: names live security gaps and org decisions; keep it out of the public repo
+HIPPO_ORG_DATABASE_OPTIONS.md
