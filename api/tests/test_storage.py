@@ -218,3 +218,43 @@ def test_the_connector_tool(api, client):
     assert storage(writer, action="cors", rules=[], agent="Flow")[0] is True                           # admins
     assert storage(admin, action="cors", rules=[], agent="Claude")[1] == {"rules": []}
     assert storage(reader, action="nope")[0] is True
+
+
+def test_an_app_token(api, client, monkeypatch):
+    """An app's own token (connector.APPS, token exchange) reaches only the keys under the app's prefix, with no
+    empty, "." or ".." part, at write level at most."""
+    from test_connector import app_token
+    t2 = {"Authorization": f"Bearer {app_token(client, monkeypatch, 'writer@taraz.tech')}"}
+
+    def call(method, path, **kw):
+        return client.request(method, path, headers={**t2, **kw.pop("headers", {})}, **kw)
+    r = call("PUT", OBJ + "test-app/2026/a.txt", content=b"fatura", headers={"Content-Type": "text/plain"})
+    assert r.status_code == 201
+    assert last_log() == ("writer@taraz.tech", "storage put", "test-app/2026/a.txt", "6 bytes, text/plain", "Test app")
+    assert call("GET", OBJ + "test-app/2026/a.txt").content == b"fatura"
+    listed = call("GET", "/api/v1/storage/objects", params={"prefix": "test-app/"}).json()["objects"]
+    assert [o["key"] for o in listed] == ["test-app/2026/a.txt"]
+    assert call("POST", "/api/v1/storage/copy", json={"source": "test-app/2026/a.txt", "target": "test-app/b.txt"}).status_code == 200
+    assert call("POST", "/api/v1/storage/presign", json={"key": "test-app/b.txt"}).status_code == 200
+    assert call("POST", "/api/v1/storage/delete", json={"keys": ["test-app/b.txt"]}).json() == {"deleted": 1, "failed": []}
+
+    for method, path, kw in (
+            ("PUT", OBJ + "linked2.txt", {"content": b"x"}),                        # outside the prefix
+            ("PUT", OBJ + "test-app/%2E%2E/x.txt", {"content": b"x"}),             # a ".." part
+            ("PUT", OBJ + "test-app/%2E/x.txt", {"content": b"x"}),
+            ("PUT", OBJ + "test-app//x.txt", {"content": b"x"}),                    # an empty part
+            ("GET", OBJ + "linked.txt", {}), ("HEAD", OBJ + "linked.txt", {}), ("DELETE", OBJ + "linked.txt", {}),
+            ("GET", "/api/v1/storage/objects", {}),                                # a listing without the prefix
+            ("GET", "/api/v1/storage/objects", {"params": {"prefix": "test-app"}}),
+            ("POST", "/api/v1/storage/copy", {"json": {"source": "linked.txt", "target": "test-app/l.txt"}}),
+            ("POST", "/api/v1/storage/copy", {"json": {"source": "test-app/2026/a.txt", "target": "test-app/../x"}}),
+            ("POST", "/api/v1/storage/presign", {"json": {"key": "linked.txt"}}),
+            ("POST", "/api/v1/storage/presign", {"json": {"key": "test-app/../linked.txt", "method": "PUT"}}),
+            ("POST", "/api/v1/storage/delete", {"json": {"keys": ["test-app/2026/a.txt", "linked.txt"]}}),
+            ("POST", "/api/v1/storage/delete", {"json": {"prefix": "test-app/"}}),   # admins
+            ("GET", "/api/v1/storage/cors", {}),                                    # the bucket's own settings
+            ("PUT", "/api/v1/storage/cors", {"json": {"rules": []}})):               # admins
+        assert call(method, path, **kw).status_code == 403, (method, path)
+    assert api("reader", "HEAD", OBJ + "linked.txt").status_code == 200              # nothing outside was touched
+    assert call("HEAD", OBJ + "test-app/2026/a.txt").status_code == 200              # nor inside, by a refused call
+    assert call("DELETE", OBJ + "test-app/2026/a.txt").json() == {"deleted": "test-app/2026/a.txt"}

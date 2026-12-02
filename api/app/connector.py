@@ -15,7 +15,7 @@ import secrets
 import time
 from urllib.parse import urlencode, urlparse
 
-from fastapi import APIRouter, Body, Form, Header, HTTPException, Request
+from fastapi import APIRouter, Body, Form, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from psycopg import pq
@@ -28,7 +28,7 @@ from .settings import S
 
 router = APIRouter()
 SIGN = URLSafeTimedSerializer(S.SECRET_KEY)
-ACCESS_SECONDS, REFRESH_SECONDS, CODE_SECONDS = 3600, 30 * 86400, 300
+ACCESS_SECONDS, REFRESH_SECONDS, CODE_SECONDS, APP_SECONDS = 3600, 30 * 86400, 300, 900
 VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 
@@ -75,6 +75,48 @@ def good_redirect(uri):
     return uri in CALLBACKS or (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1"))
 
 
+# Apps: services that use Hippo's REST APIs for one signed-in person, each limited to its own data (HIPPO_API.md,
+# section 12). A sign-in made with resource=<the app's address> works only in the token exchange (exchange below),
+# where the app, with its secret, swaps it for its own token. Only the secret's SHA-256 is here; the secret itself is
+# in the app's own settings.
+APPS = {"uyumsoft": {
+    "title": "Uyumsoft connector", "resource": "https://uyumsoft-connector-production.up.railway.app/mcp",
+    "mongo": ("uyumsoft",), "prefix": "uyumsoft/",
+    "secret_sha256": "ff5d16ccc31709f2d6890280add874b881286476bc80d24cdaa48227ea47bd75"}}
+
+
+def norm(url):
+    """A resource as compared: scheme and host in lower case, no trailing slash."""
+    p = urlparse(url)
+    return p._replace(scheme=p.scheme.lower(), netloc=p.netloc.lower()).geturl().rstrip("/")
+
+
+def origin(url):
+    p = urlparse(norm(url))
+    return f"{p.scheme}://{p.netloc}"
+
+
+def app_for(resource):
+    """The app a sign-in is for (RFC 8707): None for Hippo itself (no resource, or one on Hippo's own address); an
+    app's name for its address or that address's origin alone; False for anything else (invalid_target)."""
+    try:
+        if not resource or origin(resource) == origin(S.PUBLIC_URL):
+            return None
+        for name, app in APPS.items():
+            if norm(resource) in (norm(app["resource"]), origin(app["resource"])):
+                return name
+    except ValueError:                      # not a URL at all
+        pass
+    return False
+
+
+def one_app(resources):
+    """app_for over every resource value sent (RFC 8707 allows several). A token is for one target only, so values
+    that name different ones get invalid_target (False)."""
+    found = {app_for(r) for r in resources} or {None}
+    return found.pop() if len(found) == 1 else False
+
+
 @router.post("/oauth/register", status_code=201)
 def register(body: dict = Body(...)):
     uris = body.get("redirect_uris") or []
@@ -98,12 +140,21 @@ def check_request(client_id, redirect_uri, code_challenge, method):
     return client
 
 
+def back(redirect_uri, **params):
+    """To the client's return address, with the code or an error."""
+    return RedirectResponse(redirect_uri + ("&" if "?" in redirect_uri else "?") + urlencode(params), 303)
+
+
 @router.get("/oauth/authorize")
 def authorize(request: Request, client_id: str = "", redirect_uri: str = "", state: str = "", code_challenge: str = "",
-              code_challenge_method: str = "", response_type: str = "code"):
+              code_challenge_method: str = "", response_type: str = "code", resource: list[str] = Query([])):
     client = check_request(client_id, redirect_uri, code_challenge, code_challenge_method)
     if response_type != "code":
         raise HTTPException(400, "Only response_type=code is supported")
+    app = one_app(resource)
+    if app is False:
+        return back(redirect_uri, error="invalid_target", error_description="Hippo has no app at this resource",
+                    state=state)
     uid = request.session.get("uid")
     if not uid:
         return RedirectResponse("/signin?" + urlencode({"next": str(request.url.path) + "?" + request.url.query}))
@@ -114,50 +165,98 @@ def authorize(request: Request, client_id: str = "", redirect_uri: str = "", sta
         return RedirectResponse("/signin?error=denied")
     request.session["oauth_csrf"] = csrf = secrets.token_urlsafe(24)
     fields = {"client_id": client_id, "redirect_uri": redirect_uri, "state": state, "code_challenge": code_challenge,
-              "csrf": csrf}
+              "resource": resource[0] if resource else "", "csrf": csrf}
     hidden = "".join(f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in fields.items())
-    who, app = html.escape(user["email"]), html.escape(client["n"])
-    host = html.escape(urlparse(redirect_uri).hostname or "")
-    return HTMLResponse(CONSENT.format(app=app, host=host, who=who, hidden=hidden))
+    who, host = html.escape(user["email"]), html.escape(urlparse(redirect_uri).hostname or "")
+    what, reach = "read and change BOMTree and Hippo", "It gets the same rights you have there."
+    if app:
+        a = APPS[app]
+        what = f"use <b>{html.escape(a['title'])}</b>"
+        reach = html.escape(f"It reaches only MongoDB database {', '.join(a['mongo'])} and the files under "
+                            f"{a['prefix']} in Hippo, with your rights there (write at most).")
+    return HTMLResponse(CONSENT.format(client=html.escape(client["n"]), host=host, what=what, who=who, reach=reach,
+                                       hidden=hidden))
 
 
 @router.post("/oauth/authorize")
 def consent(request: Request, client_id: str = Form(...), redirect_uri: str = Form(...), state: str = Form(""),
-            code_challenge: str = Form(...), csrf: str = Form(...), decision: str = Form(...)):
+            code_challenge: str = Form(...), csrf: str = Form(...), decision: str = Form(...),
+            resource: list[str] = Form([])):
     check_request(client_id, redirect_uri, code_challenge, "S256")
+    app = one_app(resource)
+    if app is False:
+        raise HTTPException(400, "Hippo has no app at this resource")
     uid = request.session.get("uid")
     if not uid or not secrets.compare_digest(csrf, request.session.pop("oauth_csrf", "")):
         raise HTTPException(400, "The sign-in expired. Start again from claude.ai.")
-    sep = "&" if "?" in redirect_uri else "?"
     if decision != "allow":
-        return RedirectResponse(redirect_uri + sep + urlencode({"error": "access_denied", "state": state}), 303)
-    code = SIGN.dumps({"u": uid, "c": client_id, "r": redirect_uri, "ch": code_challenge}, salt="code")
-    return RedirectResponse(redirect_uri + sep + urlencode({"code": code, "state": state}), 303)
+        return back(redirect_uri, error="access_denied", state=state)
+    code = SIGN.dumps({"u": uid, "c": client_id, "r": redirect_uri, "ch": code_challenge, "a": app},
+                      salt="app-code" if app else "code")
+    return back(redirect_uri, code=code, state=state)
 
 
-def tokens(uid, client_id):
-    return {"access_token": SIGN.dumps({"u": uid, "c": client_id}, salt="access"), "token_type": "Bearer",
+def tokens(uid, client_id, app):
+    """app: the app the sign-in is for ("a"), or None for Hippo itself. An app's code and tokens have their own salts
+    ("app-..."), so a Hippo from before apps (after a rollback) refuses them instead of taking them for its own."""
+    data, kind = {"u": uid, "c": client_id, "a": app}, "app-" if app else ""
+    return {"access_token": SIGN.dumps(data, salt=kind + "access"), "token_type": "Bearer",
             "expires_in": ACCESS_SECONDS, "scope": "bomtree",
-            "refresh_token": SIGN.dumps({"u": uid, "c": client_id}, salt="refresh")}
+            "refresh_token": SIGN.dumps(data, salt=kind + "refresh")}
+
+
+EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
+ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
 
 
 @router.post("/oauth/token")
-def token(grant_type: str = Form(...), code: str = Form(""), redirect_uri: str = Form(""), client_id: str = Form(""),
-          code_verifier: str = Form(""), refresh_token: str = Form("")):
+def token(response: Response, grant_type: str = Form(...), code: str = Form(""), redirect_uri: str = Form(""),
+          client_id: str = Form(""), code_verifier: str = Form(""), refresh_token: str = Form(""),
+          resource: list[str] = Form([]), client_secret: str = Form(""), subject_token: str = Form(""),
+          subject_token_type: str = Form("")):
+    response.headers["Cache-Control"] = "no-store"          # on the replies that carry tokens (RFC 6749 5.1)
+    # a sign-in keeps the app it was made for (tokens made before apps have no "a": Hippo itself)
     if grant_type == "authorization_code":
-        c = signed("code", code, CODE_SECONDS)
+        c = signed("code", code, CODE_SECONDS) or signed("app-code", code, CODE_SECONDS)
         if not c or c["c"] != client_id or c["r"] != redirect_uri:
             return oauth_error("invalid_grant", "The code is wrong or expired")
         digest = base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest()).rstrip(b"=").decode()
         if not secrets.compare_digest(digest, c["ch"]):
             return oauth_error("invalid_grant", "PKCE check failed")
-        return tokens(c["u"], client_id)
+        if any(resource) and one_app(resource) != c.get("a"):
+            return oauth_error("invalid_target", "The code was given for another resource")
+        return tokens(c["u"], client_id, c.get("a"))
     if grant_type == "refresh_token":
-        r = signed("refresh", refresh_token, REFRESH_SECONDS)
+        r = signed("refresh", refresh_token, REFRESH_SECONDS) or signed("app-refresh", refresh_token, REFRESH_SECONDS)
         if not r or (client_id and r["c"] != client_id):
             return oauth_error("invalid_grant", "The refresh token is wrong or expired")
-        return tokens(r["u"], r["c"])
+        if any(resource) and one_app(resource) != r.get("a"):
+            return oauth_error("invalid_target", "The refresh token was given for another resource")
+        return tokens(r["u"], r["c"], r.get("a"))
+    if grant_type == EXCHANGE:
+        return exchange(client_id, client_secret, subject_token, subject_token_type)
     return oauth_error("unsupported_grant_type", grant_type)
+
+
+def exchange(client_id, client_secret, subject_token, subject_token_type):
+    """RFC 8693: an app (client_id, with its secret) swaps the token a person signed in to it with (made for that
+    app) for its own: 15 minutes, no refresh token, for Hippo's MongoDB and object store APIs only (app_user)."""
+    app = APPS.get(client_id)
+    if not app or not secrets.compare_digest(hashlib.sha256(client_secret.encode()).hexdigest(), app["secret_sha256"]):
+        return oauth_error("invalid_client", "Unknown app or wrong secret", 401)
+    if not subject_token or subject_token_type != ACCESS_TOKEN:
+        return oauth_error("invalid_request", f"Send subject_token, an access token ({ACCESS_TOKEN})")
+    t = signed("app-access", subject_token, ACCESS_SECONDS)
+    if not t or t.get("a") != client_id or not switched_on(t["u"]):
+        return oauth_error("invalid_grant", "The token is wrong or expired, was not made for this app, or its person "
+                                            "was switched off")
+    return {"access_token": SIGN.dumps({"u": t["u"], "a": client_id}, salt="app"), "issued_token_type": ACCESS_TOKEN,
+            "token_type": "Bearer", "expires_in": APP_SECONDS, "scope": client_id}
+
+
+def switched_on(uid):
+    with tx() as conn:
+        return conn.execute("SELECT 1 FROM users WHERE id = %s AND active AND NOT is_system", (uid,)).fetchone()
 
 
 CONSENT = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -168,8 +267,8 @@ h1{{margin:0;font-size:1.4rem;color:#0B6B66}}p{{margin:0}}.m{{color:#5A6B67;font
 form{{display:flex;gap:8px}}button{{flex:1;padding:10px;border-radius:10px;border:1px solid #D6DFDB;background:#fff;font:inherit;font-weight:600;cursor:pointer}}
 button[value=allow]{{background:#0B6B66;color:#fff;border-color:#0B6B66}}button:focus-visible{{outline:2px solid #A85B0C;outline-offset:2px}}
 </style></head><body><main><h1>BOMTree</h1>
-<p><b>{app}</b> ({host}) wants to read and change BOMTree and Hippo as <b>{who}</b>.</p>
-<p class="m">It gets the same rights you have there. Allow only if you started this yourself, from claude.ai or Buzz.</p>
+<p><b>{client}</b> ({host}) wants to {what} as <b>{who}</b>.</p>
+<p class="m">{reach} Allow only if you started this yourself, from claude.ai or Buzz.</p>
 <form method="post">{hidden}<button name="decision" value="deny">Deny</button><button name="decision" value="allow">Allow</button></form>
 </main></body></html>"""
 
@@ -212,13 +311,21 @@ WRITES = {"update_values", "append_values", "run_sql"}
 
 
 def bearer_user(authorization, resource=""):
-    """The signed-in person's id. resource is the connector's path after /mcp's own ("" for BOMTree, "/hippo/mcp")."""
+    """The signed-in person's id. resource is the connector's path after /mcp's own ("" for BOMTree, "/hippo/mcp").
+    A sign-in made for an app ("a") is refused: it is only for the app to swap in the token exchange."""
     tok = (authorization or "").removeprefix("Bearer ").strip()
     data = signed("access", tok, ACCESS_SECONDS) if tok else None
-    if not data:
+    if not data or data.get("a"):
         raise HTTPException(401, "Sign in first", headers={
             "WWW-Authenticate": f'Bearer resource_metadata="{S.PUBLIC_URL}/.well-known/oauth-protected-resource{resource}"'})
     return data["u"]
+
+
+def app_user(authorization):
+    """An app's own token (from the token exchange): (the person's id, the app), or None for any other token."""
+    tok = (authorization or "").removeprefix("Bearer ").strip()
+    data = signed("app", tok, APP_SECONDS) if tok else None
+    return (data["u"], data["a"]) if data and data.get("a") in APPS else None
 
 
 @router.get("/mcp")

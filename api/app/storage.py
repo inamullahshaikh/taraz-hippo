@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import connector
-from .hippo import ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, need, pick, run_tool
+from .hippo import ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, inside, need, pick, run_tool
 from .settings import S
 
 router = APIRouter(prefix="/api/v1/storage", route_class=busy_limited("The object store", 8))
@@ -81,6 +81,7 @@ def list_objects(prefix: str = "", delimiter: str = "", limit: int = Query(1000,
                  me=READ):
     """A page of objects in key order. With delimiter=/ the next level's folders come apart, as folders.
     next is the token for the following page (null on the last)."""
+    inside(me, prefix, folder=True)
     kw = {"Bucket": S.S3_BUCKET, "Prefix": prefix, "MaxKeys": limit}
     if delimiter:
         kw["Delimiter"] = delimiter
@@ -200,6 +201,7 @@ class Copy(BaseModel):
 def copy(body: Copy, request: Request, me=WRITE):
     """Copies an object to another key (replacing what is there), or moves it: copy, then delete the source.
     ponytail: one CopyObject call, so 5 GB at most; a multipart copy if bigger files ever need moving."""
+    inside(me, body.source, body.target)
     if valid(body.target) == body.source:
         raise HTTPException(422, "The target must be another key")
     size, old = head(body.source)["ContentLength"], existing(body.target)
@@ -224,6 +226,7 @@ def delete_many(body: Remove, request: Request, me=WRITE):
         raise HTTPException(422, "Give either keys or a prefix")
     if body.prefix:
         need(me, "admin")
+    inside(me, *body.keys)
     keys = body.keys or [o["Key"] for page in s3().get_paginator("list_objects_v2").paginate(Bucket=S.S3_BUCKET,
                                                                                               Prefix=body.prefix)
                          for o in page.get("Contents", [])]
@@ -251,6 +254,7 @@ class Link(BaseModel):
 def presign(body: Link, request: Request, me=READ):
     """A link straight to the bucket, usable without signing in until it expires (switching the person off does
     not stop it): GET downloads the object, as an attachment; PUT uploads the request body to the key (write)."""
+    inside(me, body.key)
     if body.expires > LINK_SECONDS[body.method]:
         raise HTTPException(422, f"A {body.method} link lasts {LINK_SECONDS[body.method]} seconds at most")
     params = {"Bucket": S.S3_BUCKET, "Key": body.key}
@@ -271,6 +275,7 @@ def presign(body: Link, request: Request, me=READ):
 
 @router.get("/cors")
 def cors(me=READ):
+    inside(me, "")                          # the bucket's own settings: no app's (403 for an app's token)
     try:
         return {"rules": s3().get_bucket_cors(Bucket=S.S3_BUCKET)["CORSRules"]}
     except ClientError as e:

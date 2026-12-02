@@ -396,3 +396,32 @@ def test_not_set_up_or_unreachable(api):
     finally:
         S.MONGO_URL = url
         mongo.client.cache_clear()
+
+
+def test_an_app_token(api, client, monkeypatch):
+    """An app's own token (connector.APPS, token exchange) reaches only the app's databases, at write level at most,
+    and its changes name the app."""
+    from test_connector import app_token
+    raw = MongoClient(os.environ["MONGO_URL"])
+    raw.drop_database("hippo_app")
+    raw.hippo_test.marker.insert_one({})                                              # another database is there
+    app_db = "/api/v1/mongo/databases/hippo_app"
+    inv = app_db + "/collections/invoices"
+    try:
+        assert api("admin", "POST", app_db + "/collections", json={"name": "invoices"}).status_code == 201   # by an admin
+        t2 = {"Authorization": f"Bearer {app_token(client, monkeypatch, 'admin@taraz.tech')}"}
+        r = client.post(inv + "/documents", json={"_id": "F1", "total": 5}, headers={**t2, "X-Hippo-Agent": "Claude"})
+        assert r.status_code == 201 and last_log()[:3] == ("admin@taraz.tech", "mongo insert 1", "hippo_app.invoices")
+        assert last_log()[5] == "Test app: Claude"                                    # it can't pose as another agent
+        assert client.patch(inv + "/documents/F1", json={"total": 6}, headers=t2).json() == {"matched": 1, "modified": 1}
+        assert last_log()[5] == "Test app"
+        assert client.post(inv + "/find", json={}, headers=t2).json()["documents"] == [{"_id": "F1", "total": 6}]
+        assert [d["name"] for d in client.get("/api/v1/mongo/databases", headers=t2).json()] == ["hippo_app"]
+        # other databases, and admins' calls (the person is a Hippo admin; the app acts as write)
+        for method, path, body in (("GET", DB + "/collections", None), ("POST", THINGS + "/documents", {"x": 1}),
+                                   ("POST", app_db + "/collections", {"name": "more"}),
+                                   ("POST", app_db + "/command", {"ping": 1}),
+                                   ("POST", inv + "/aggregate", {"pipeline": [{"$out": "copy"}]})):
+            assert client.request(method, path, json=body, headers=t2).status_code == 403, path
+    finally:
+        raw.drop_database("hippo_app")

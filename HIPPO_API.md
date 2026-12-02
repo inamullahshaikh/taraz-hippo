@@ -15,7 +15,7 @@ Both run the same code, so both answer every endpoint below. Each has its own `S
 |---|---|---|
 | `/hippo/mcp` | **Hippo connector** (MCP): SQL over the whole database, MongoDB and the object store | OAuth bearer token |
 | `/mcp` | **BOMTree connector** (MCP): BOMTree as Google-Sheets-shaped tabs, plus SQL | OAuth bearer token |
-| `/oauth/*`, `/.well-known/*` | OAuth 2.1 server for both connectors | none |
+| `/oauth/*`, `/.well-known/*` | OAuth 2.1 server for both connectors and for apps (section 12) | none |
 | `/api/v1/mongo/...` | **MongoDB** REST API (section 10) | OAuth bearer token or session cookie |
 | `/api/v1/storage/...` | **Object store** REST API (section 11) | OAuth bearer token or session cookie |
 | `/api/v1/...` (the rest) | REST used by the web pages | session cookie |
@@ -30,6 +30,7 @@ The files `routers/catalog.py`, `ops.py`, `parts.py`, `versions.py`, `work.py` a
 1. **MCP + OAuth** (recommended). A person signs in once with Google (or Microsoft) and the client then acts as that person, with that person's rights. Any MCP client that supports remote HTTP servers with OAuth works.
 2. **REST with a session cookie.** Only usable from a browser on the same site (the cookie is `SameSite=Lax`). It's meant for Hippo's own pages. The MongoDB and object store APIs (sections 10 and 11) also take the OAuth bearer token from section 3, so apps and scripts that sign in themselves can use them. Agents that reach Hippo through the Hippo connector use its `mongo` and `storage` tools instead (section 5).
 3. **A dedicated Postgres login.** For machine-to-machine work with no person, such as the Buzz archiver (`buzz_archiver`, file 9). The database owner creates the login and grants it a schema. There are no API keys.
+4. **An app** (section 12). A separate service, such as the Uyumsoft connector, that people sign in to with Hippo's OAuth. It uses the MongoDB and object store APIs for that person, limited to its own data.
 
 ## 3. Sign-in (OAuth 2.1)
 
@@ -78,7 +79,7 @@ grant_type=refresh_token&refresh_token=...&client_id=...
 The reply is `{"access_token", "token_type": "Bearer", "expires_in": 3600, "scope": "bomtree", "refresh_token"}`.
 
 - The access token lasts **1 hour** and the refresh token **30 days**. Every refresh issues a new refresh token, so a client that refreshes at least once every 30 days never has to sign in again.
-- A token works on `/hippo/mcp`, `/mcp` and the MongoDB and object store APIs of the service that issued it.
+- A token works on `/hippo/mcp`, `/mcp` and the MongoDB and object store APIs of the service that issued it. A sign-in made for an app (`resource`, section 12) is the exception: its token works only in that app's token exchange.
 - **Revoking access:** a Hippo admin switches the person off in `/admin`. Every call then fails at once ("Your access was switched off"). There is no per-token revoke. Object store links the person already got keep working until they expire (section 11).
 - Only people a Hippo admin added in `/admin` can sign in. A company-domain address must use the company's Google Workspace account.
 
@@ -349,12 +350,64 @@ curl -s -X POST "$HIPPO/api/v1/storage/presign" -H "$H" -H "$J" -d '{"key": "rep
 - `MONGO_URL`: a reference to the MongoDB service's `MONGO_URL`.
 - `AWS_ENDPOINT_URL`, `AWS_S3_BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_DEFAULT_REGION`: references to the bucket's `ENDPOINT`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` and `REGION`.
 
-## 12. Errors
+## 12. Apps
+
+An app is a separate service that uses the MongoDB and object store APIs (sections 10 and 11) for one signed-in person at a time, limited to its own data. People use it from claude.ai, Claude Code or the Buzz app hub, and sign in at Hippo. The first app is the Uyumsoft connector (`https://uyumsoft-connector-production.up.railway.app/mcp`).
+
+**Registry.** Apps are listed in `APPS` in `api/app/connector.py`, next to `CALLBACKS`:
+
+| Field | |
+|---|---|
+| the key | the app's name, its `client_id` in the token exchange: `uyumsoft` |
+| `title` | shown on the consent screen and in the change log: `Uyumsoft connector` |
+| `resource` | the app's MCP address |
+| `mongo` | the MongoDB databases it reaches: `("uyumsoft",)` |
+| `prefix` | the start of every bucket key it reaches: `uyumsoft/` |
+| `secret_sha256` | the SHA-256 of its client secret, in hex. The secret itself is only in the app's own settings (`HIPPO_CLIENT_SECRET` for the Uyumsoft connector). |
+
+**1. Sign-in for an app (RFC 8707).** The MCP client signs in as in section 3 and sends `resource=<the app's address>` to `/oauth/authorize` and `/oauth/token`. Hippo reads it like this:
+- No `resource`, or any address on Hippo's own origin (`PUBLIC_URL`): a token for all of Hippo, as in section 3.
+- An app's `resource`, or its origin alone (scheme and host compared in lower case, a trailing `/` ignored): a token for that app.
+- Anything else, or several `resource` values that name different targets (a token is for one): `invalid_target`. `/oauth/authorize` sends it back to the client's `redirect_uri`; `/oauth/token` answers `400`.
+
+The consent screen names the app and what it reaches. Its access token works only as the `subject_token` of the app's token exchange, and its refresh token only in a refresh (`grant_type=refresh_token`), which keeps the app. `/hippo/mcp`, `/mcp` and the REST APIs answer `401` to both. A `resource` on a refresh or a code redemption that names another app, or Hippo itself, gets `invalid_target`.
+
+**2. Token exchange (RFC 8693).** Before it calls Hippo, the app swaps the person's token for its own at `POST /oauth/token` (form-encoded):
+
+```
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=uyumsoft&client_secret=<secret>
+&subject_token=<the person's token>&subject_token_type=urn:ietf:params:oauth:token-type:access_token
+```
+
+The reply is `{"access_token", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": 900, "scope": "uyumsoft"}`. The app's token lasts 15 minutes and has no refresh token; the app exchanges again.
+
+| Error | When |
+|---|---|
+| `401 invalid_client` | unknown app, or wrong secret |
+| `400 invalid_request` | no `subject_token`, or a `subject_token_type` other than `access_token` |
+| `400 invalid_grant` | the token is wrong or expired, was not made for this app, or its person was switched off |
+
+Hippo answers `invalid_grant` here, not RFC 8693's `invalid_request`, so an app can tell "sign in again" from a malformed request: on `invalid_grant` an app answers its own client `401`.
+
+**3. What the app's token reaches.** The MongoDB and object store APIs only, as its person, limited to the app. `/hippo/mcp` and `/mcp` answer `401`.
+- **Level:** the person's Hippo level, at most `write`. An admin acts as `write`, so admin calls answer `403`.
+- **MongoDB:** `{db}` must be one of the app's databases (`403` otherwise). `GET /databases` lists only those.
+- **Object store:** every key must start with the app's prefix and have no empty, `.` or `..` part (`403` otherwise). That covers keys in the path (get, head, put, delete), the body (copy `source` and `target`, `keys` of `POST /delete`, presign `key`) and a listing's `prefix`, which may end in `/`. The bucket's CORS rules (`GET /cors`) are no app's: `403`.
+- **Change log:** the agent is `<title>: <X-Hippo-Agent>`, or the title alone without the header, so an app can't pose as another agent.
+
+**Adding an app.**
+1. Make a long random secret and keep it only in the app's own settings. Its hash: `printf %s "$SECRET" | sha256sum`.
+2. Add the app to `APPS`: name, `title`, `resource`, `mongo`, `prefix` and `secret_sha256`. Push to `main`; Hippo redeploys (bomtree-app only by hand).
+3. A Hippo admin creates the app's collections (`POST /api/v1/mongo/databases/<db>/collections`). The app can't: it acts at write level at most.
+4. The app serves protected-resource metadata that names Hippo as its authorization server, answers `401` with `WWW-Authenticate: Bearer resource_metadata=...` when there is no token, and calls Hippo only with the token it got from the exchange.
+5. People who use the app need a Hippo level (section 5).
+
+## 13. Errors
 
 | HTTP | When |
 |---|---|
-| 401 | no token, an expired token, or the person was switched off |
-| 403 | missing role or level, or the agent is not in `hippo.writers` (`BT403`) |
+| 401 | no token, an expired token, or the person was switched off; a sign-in made for an app, used anywhere but its token exchange |
+| 403 | missing role or level, or the agent is not in `hippo.writers` (`BT403`); for an app, data outside its databases or prefix |
 | 404 | unknown tab, sheet, tool, collection, document or object, or a database rule says not found (`BT404`) |
 | 409 | a conflict in a database rule (`BT409`), a duplicate person, a MongoDB duplicate key, or a collection that already exists |
 | 422 | bad input, a check or unique violation, or another database rule (`BT4xx`); for MongoDB, anything it refused |

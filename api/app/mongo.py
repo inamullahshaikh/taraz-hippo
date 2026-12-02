@@ -184,7 +184,9 @@ def a_document(value, what):
 
 @router.get("/databases")
 def databases(me=READ):
-    return out([d for d in client().list_databases() if d["name"] not in RESERVED])
+    mine = connector.APPS[me["app"]]["mongo"] if me.get("app") else None      # an app sees only its own
+    return out([d for d in client().list_databases()
+                if d["name"] not in RESERVED and (mine is None or d["name"] in mine)])
 
 
 @router.delete(DB)

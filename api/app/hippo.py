@@ -185,12 +185,42 @@ def person(uid):
 
 def level(lvl):
     """The REST APIs' check (MongoDB, the object store): the caller signs in with the connector's OAuth token
-    (Authorization: Bearer, for apps, agents and scripts) or the session cookie (Hippo's own pages)."""
+    (Authorization: Bearer, for apps, agents and scripts), an app's own token (connector.exchange: see for_app) or
+    the session cookie (Hippo's own pages)."""
     def check(request: Request, authorization: str = Header(None)):
-        me = person(connector.bearer_user(authorization, "/hippo/mcp") if authorization else session_uid(request))
+        app = connector.app_user(authorization)
+        if app:
+            me = for_app(person(app[0]), app[1], request.path_params)
+        else:
+            me = person(connector.bearer_user(authorization, "/hippo/mcp") if authorization else session_uid(request))
         need(me, lvl)
         return me
     return Depends(check)
+
+
+def for_app(me, app, path):
+    """An app's token acts as its person, at write level at most (an admin acts as write), on the app's own data
+    only: its MongoDB databases ({db} in the path) and the keys under its prefix ({key} here; storage.py checks the
+    keys in bodies and queries)."""
+    me = {**me, "level": "write" if me["level"] == "admin" else me["level"], "app": app}
+    a = connector.APPS[app]
+    if "db" in path and path["db"] not in a["mongo"]:
+        raise HTTPException(403, f"{a['title']} reaches only MongoDB database {', '.join(a['mongo'])}")
+    if "key" in path:
+        inside(me, path["key"])
+    return me
+
+
+def inside(me, *keys, folder=False):
+    """An app's token reaches only keys under its prefix, with no empty, "." or ".." part, which a store or a link
+    could resolve to a key outside it. A listing's prefix (folder) may end in "/". Other callers reach every key."""
+    if not me.get("app"):
+        return
+    a = connector.APPS[me["app"]]
+    for key in keys:
+        parts = (key.removesuffix("/") if folder else key).split("/")
+        if not key.startswith(a["prefix"]) or {"", ".", ".."} & set(parts):
+            raise HTTPException(403, f"{a['title']} reaches only keys under {a['prefix']}")
 
 
 READ, WRITE, ADMIN = level("read"), level("write"), level("admin")
@@ -265,10 +295,15 @@ class Changes:
 def changed(me, request):
     """For changes outside Postgres (MongoDB, the object store): yields Changes, which log each change in
     hippo.change_log under the person, with the agent (X-Hippo-Agent, default 'API'), reason (X-Hippo-Reason)
-    and Books note (X-Hippo-Books-Note) the caller sent. The log's connection is made first and held (outside a
+    and Books note (X-Hippo-Books-Note) the caller sent. An app's agent comes after its title ("Uyumsoft connector:
+    Claude"), so it can't pose as another agent. The log's connection is made first and held (outside a
     transaction) while MongoDB or the bucket works: if the level's 20 connections are all in use, 503 and nothing
     changes."""
-    agent = (header(request, "x-hippo-agent") or "API")[:80]
+    agent = header(request, "x-hippo-agent")
+    if me.get("app"):
+        title = connector.APPS[me["app"]]["title"]
+        agent = f"{title}: {agent}" if agent else title
+    agent = (agent or "API")[:80]
     reason, note = header(request, "x-hippo-reason"), header(request, "x-hippo-books-note")
     try:
         conn = connect(me["level"])

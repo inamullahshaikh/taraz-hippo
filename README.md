@@ -111,6 +111,8 @@ Backups taken just before going live (pg_dump, restore tested) are kept outside 
     HIPPO_WRITE_URL=postgresql://hippo_write:${{HIPPO_WRITE_PASSWORD}}@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/${{Postgres.PGDATABASE}}
     HIPPO_ADMIN_URL=postgresql://hippo_admin:${{HIPPO_ADMIN_PASSWORD}}@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/${{Postgres.PGDATABASE}}
     ```
+
+    Don't change `PUBLIC_URL` once connectors use it, nor serve Hippo on a second domain: clients send their Hippo address as `resource` on every refresh (HIPPO_API.md section 12), Hippo answers `invalid_target` to any other origin, and each existing connector then has to be added again.
 5. In Google Cloud, add `<PUBLIC_URL>/api/v1/auth/callback` to the OAuth client's authorized redirect URIs, so people can sign in on the Hippo domain.
 6. In claude.ai, an organization owner adds a custom connector named **Hippo** with the URL `<PUBLIC_URL>/hippo/mcp`.
 7. Run `7_agents_and_drafts.sql` as one query, as the database owner: `psql $env:BOMTREE_DB -X -c (Get-Content 7_agents_and_drafts.sql -Raw)`. psql must print `BEGIN` ... `COMMIT`; then `SELECT to_regclass('hippo.writers'), (SELECT count(*) FROM pg_trigger WHERE tgname = 'hippo_writers')` must give the table and one trigger per BOMTree table (31 in Nov 2026). Windows PowerShell 5.1 splits a command at double quotes inside it, and psql then runs only the first comment lines and still exits 0, so the file has none. It changes nothing until code that names agents is deployed: changes without an agent name are not checked. Then the BOMTree page passes `agent: "BOMTree page"` in its `update_values` and `append_values` calls (everyone reloads it), and only then is the new code deployed to both services.
