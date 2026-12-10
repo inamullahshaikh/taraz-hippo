@@ -173,7 +173,8 @@ def authorize(request: Request, client_id: str = "", redirect_uri: str = "", sta
         a = APPS[app]
         what = f"use <b>{html.escape(a['title'])}</b>"
         reach = html.escape(f"It reaches only MongoDB database {', '.join(a['mongo'])} and the files under "
-                            f"{a['prefix']} in Hippo, with your rights there (write at most).")
+                            f"{a['prefix']} in Hippo. There it may create, change and remove collections and files "
+                            f"if you may change Hippo, or only read them if you may only read.")
     return HTMLResponse(CONSENT.format(client=html.escape(client["n"]), host=host, what=what, who=who, reach=reach,
                                        hidden=hidden))
 

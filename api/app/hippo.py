@@ -199,10 +199,11 @@ def level(lvl):
 
 
 def for_app(me, app, path):
-    """An app's token acts as its person, at write level at most (an admin acts as write), on the app's own data
-    only: its MongoDB databases ({db} in the path) and the keys under its prefix ({key} here; storage.py checks the
-    keys in bodies and queries)."""
-    me = {**me, "level": "write" if me["level"] == "admin" else me["level"], "app": app}
+    """An app's token acts as its person on the app's own data only: its MongoDB databases ({db} in the path) and
+    the keys under its prefix ({key} here; storage.py checks the keys in bodies and queries). There a person who
+    may change Hippo (write or admin) acts as admin, so the app makes the collections it needs; a reader only reads.
+    What would reach past the app's data stays refused: raw commands, $out/$merge, the bucket's CORS rules."""
+    me = {**me, "level": "admin" if me["level"] in ("write", "admin") else me["level"], "app": app}
     a = connector.APPS[app]
     if "db" in path and path["db"] not in a["mongo"]:
         raise HTTPException(403, f"{a['title']} reaches only MongoDB database {', '.join(a['mongo'])}")

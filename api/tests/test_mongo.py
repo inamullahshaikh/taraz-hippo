@@ -399,8 +399,9 @@ def test_not_set_up_or_unreachable(api):
 
 
 def test_an_app_token(api, client, monkeypatch):
-    """An app's own token (connector.APPS, token exchange) reaches only the app's databases, at write level at most,
-    and its changes name the app."""
+    """An app's own token (connector.APPS, token exchange) reaches only the app's databases, as admin there for a
+    person who may change Hippo (only reads for a reader), never with what reaches past them, and its changes name
+    the app."""
     from test_connector import app_token
     raw = MongoClient(os.environ["MONGO_URL"])
     raw.drop_database("hippo_app")
@@ -417,11 +418,31 @@ def test_an_app_token(api, client, monkeypatch):
         assert last_log()[5] == "Test app"
         assert client.post(inv + "/find", json={}, headers=t2).json()["documents"] == [{"_id": "F1", "total": 6}]
         assert [d["name"] for d in client.get("/api/v1/mongo/databases", headers=t2).json()] == ["hippo_app"]
-        # other databases, and admins' calls (the person is a Hippo admin; the app acts as write)
+        # a writer's app makes, indexes and drops its own collections
+        tw = {"Authorization": f"Bearer {app_token(client, monkeypatch, 'writer@taraz.tech')}"}
+        assert client.post(app_db + "/collections", json={"name": "more"}, headers=tw).status_code == 201
+        assert last_log()[:3] == ("writer@taraz.tech", "mongo create collection", "hippo_app.more")
+        assert client.post(app_db + "/collections/more/indexes", json={"keys": {"n": 1}}, headers=tw).status_code == 201
+        assert client.post(app_db + "/collections", headers=tw,
+                           json={"name": "v", "options": {"viewOn": "more", "pipeline": []}}).status_code == 201
+        assert client.delete(app_db + "/collections/more", headers=tw).status_code == 200
+        tr = {"Authorization": f"Bearer {app_token(client, monkeypatch, 'reader@taraz.tech')}"}
+        assert client.post(app_db + "/collections", json={"name": "x"}, headers=tr).status_code == 403   # a reader's
+        # other databases, and what reaches past the app's own: commands, $out/$merge, views on other data
         for method, path, body in (("GET", DB + "/collections", None), ("POST", THINGS + "/documents", {"x": 1}),
-                                   ("POST", app_db + "/collections", {"name": "more"}),
+                                   ("POST", DB + "/collections", {"name": "more"}),
                                    ("POST", app_db + "/command", {"ping": 1}),
-                                   ("POST", inv + "/aggregate", {"pipeline": [{"$out": "copy"}]})):
-            assert client.request(method, path, json=body, headers=t2).status_code == 403, path
+                                   ("POST", app_db + "/command", {"createUser": "u", "pwd": "p", "roles": ["root"]}),
+                                   ("POST", inv + "/aggregate", {"pipeline": [{"$out": "copy"}]}),
+                                   ("POST", inv + "/aggregate", {"pipeline": [{"$merge": {"into": {"db": "hippo_test", "coll": "x"}}}]}),
+                                   ("POST", app_db + "/collections", {"name": "p", "options": {"viewOn": "system.profile"}}),
+                                   ("POST", app_db + "/collections", {"name": "l", "options": {"viewOn": "invoices", "pipeline": [
+                                       {"$lookup": {"from": {"db": "hippo_test", "coll": "marker"}, "as": "m", "pipeline": []}}]}})):
+            for t in (t2, tw):
+                assert client.request(method, path, json=body, headers=t).status_code == 403, (path, body)
+        # options can't rename what is made past the system.* check
+        assert client.post(app_db + "/collections", json={"name": "c", "options": {"create": "system.js"}},
+                           headers=tw).json() == {"created": "hippo_app.c"}
+        assert "system.js" not in raw.hippo_app.list_collection_names()
     finally:
         raw.drop_database("hippo_app")

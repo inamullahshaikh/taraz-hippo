@@ -226,6 +226,7 @@ def delete_many(body: Remove, request: Request, me=WRITE):
         raise HTTPException(422, "Give either keys or a prefix")
     if body.prefix:
         need(me, "admin")
+        inside(me, body.prefix, folder=True)
     inside(me, *body.keys)
     keys = body.keys or [o["Key"] for page in s3().get_paginator("list_objects_v2").paginate(Bucket=S.S3_BUCKET,
                                                                                               Prefix=body.prefix)
@@ -291,6 +292,7 @@ class Cors(BaseModel):
 @router.put("/cors")
 def set_cors(body: Cors, request: Request, me=ADMIN):
     """Replaces the bucket's CORS rules; no rules removes them."""
+    inside(me, "")                          # the whole bucket's: no app's
     with changed(me, request) as changes:
         changes("storage cors", "bucket CORS rules", json.dumps(body.rules))
         if body.rules:

@@ -222,7 +222,7 @@ def test_the_connector_tool(api, client):
 
 def test_an_app_token(api, client, monkeypatch):
     """An app's own token (connector.APPS, token exchange) reaches only the keys under the app's prefix, with no
-    empty, "." or ".." part, at write level at most."""
+    empty, "." or ".." part, as admin there for a person who may change Hippo, but never the bucket's settings."""
     from test_connector import app_token
     t2 = {"Authorization": f"Bearer {app_token(client, monkeypatch, 'writer@taraz.tech')}"}
 
@@ -251,10 +251,12 @@ def test_an_app_token(api, client, monkeypatch):
             ("POST", "/api/v1/storage/presign", {"json": {"key": "linked.txt"}}),
             ("POST", "/api/v1/storage/presign", {"json": {"key": "test-app/../linked.txt", "method": "PUT"}}),
             ("POST", "/api/v1/storage/delete", {"json": {"keys": ["test-app/2026/a.txt", "linked.txt"]}}),
-            ("POST", "/api/v1/storage/delete", {"json": {"prefix": "test-app/"}}),   # admins
+            ("POST", "/api/v1/storage/delete", {"json": {"prefix": "test-ap"}}),     # a folder outside the prefix
+            ("POST", "/api/v1/storage/delete", {"json": {"prefix": "test-app/../"}}),
             ("GET", "/api/v1/storage/cors", {}),                                    # the bucket's own settings
             ("PUT", "/api/v1/storage/cors", {"json": {"rules": []}})):               # admins
         assert call(method, path, **kw).status_code == 403, (method, path)
     assert api("reader", "HEAD", OBJ + "linked.txt").status_code == 200              # nothing outside was touched
     assert call("HEAD", OBJ + "test-app/2026/a.txt").status_code == 200              # nor inside, by a refused call
-    assert call("DELETE", OBJ + "test-app/2026/a.txt").json() == {"deleted": "test-app/2026/a.txt"}
+    assert call("POST", "/api/v1/storage/delete", json={"prefix": "test-app/"}).json() == {"deleted": 1, "failed": []}
+    assert api("reader", "HEAD", OBJ + "linked.txt").status_code == 200              # a whole folder, its own only

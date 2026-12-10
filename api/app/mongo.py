@@ -5,6 +5,7 @@
 - admin: also create, rename and drop collections and databases, make and drop indexes, $out/$merge, and run
   any database command (the admin, config and local databases too).
 MongoDB's own databases (admin, config, local) and system.* collections are reached only by admins' commands.
+Apps act as admin on their own databases (hippo.for_app), without command or $out/$merge, which reach other databases.
 Documents go in and out as MongoDB Extended JSON (relaxed): {"$oid": "..."}, {"$date": "..."}, {"$numberDecimal": "..."}.
 Every change goes in hippo.change_log under the person (hippo.changed).
 ponytail: levels are checked here, over the one MongoDB login in MONGO_URL; a MongoDB login per level (like
@@ -202,6 +203,8 @@ def drop_database(db: str, request: Request, me=ADMIN):
 def command(db: str, request: Request, cmd: dict = Body(...), me=ADMIN):
     """Any database command, on any database: {"collMod": "things", "validator": {...}}, {"createUser": ...} ...
     It stops after 60 s, unless it says otherwise with its own maxTimeMS."""
+    if me.get("app"):          # createUser, $out to {db, coll} ...: a command reaches past the app's databases
+        raise HTTPException(403, "Apps don't run raw MongoDB commands: use the collection and index calls")
     cmd = a_document(ejson(cmd), "The command")
     if not cmd:
         raise HTTPException(422, "Send the command as a JSON object, its name first")
@@ -233,6 +236,11 @@ class NewCollection(BaseModel):
 def create_collection(db: str, body: NewCollection, request: Request, me=ADMIN):
     collection(db, body.name, must_exist=False)
     options = a_document(ejson(body.options), "options")
+    options.pop("create", None)              # would rename what is made, past the system.* check
+    if me.get("app"):                        # a view reads as Hippo's login: same rules as a reader's pipeline
+        check_pipeline(options.get("pipeline", []))
+        if str(options.get("viewOn", "")).startswith("system."):
+            raise HTTPException(403, "system collections are MongoDB's own")
     with changed(me, request) as changes, time_limit():
         changes("mongo create collection", f"{db}.{body.name}", brief(options))
         client()[db].command({"create": body.name, **options})
@@ -392,7 +400,7 @@ def aggregate(db: str, coll: str, body: Aggregate, request: Request, me=READ):
 
 def aggregated(db, coll, body: Aggregate, request, me, cap=None):
     c, pipeline = collection(db, coll), ejson(body.pipeline)
-    if me["level"] != "admin":
+    if me["level"] != "admin" or me.get("app"):
         check_pipeline(pipeline)
     kw = {"maxTimeMS": MAX_MS} if body.allow_disk_use is None else {"maxTimeMS": MAX_MS, "allowDiskUse": body.allow_disk_use}
     writes = [k for s in pipeline if isinstance(s, dict) for k in s if k in ("$out", "$merge")]

@@ -390,7 +390,7 @@ The reply is `{"access_token", "issued_token_type": "urn:ietf:params:oauth:token
 Hippo answers `invalid_grant` here, not RFC 8693's `invalid_request`, so an app can tell "sign in again" from a malformed request: on `invalid_grant` an app answers its own client `401`.
 
 **3. What the app's token reaches.** The MongoDB and object store APIs only, as its person, limited to the app. `/hippo/mcp` and `/mcp` answer `401`.
-- **Level:** the person's Hippo level, at most `write`. An admin acts as `write`, so admin calls answer `403`.
+- **Level:** `admin` on the app's own data when the person's Hippo level is `write` or `admin`, so the app creates, renames and drops its collections, indexes and databases, and deletes whole folders. A `read` person's app only reads. Three admin calls stay `403` for apps, because they reach past the app's data: `POST …/command`, `$out`/`$merge` in an aggregation, and `PUT /cors`. A view the app creates follows the same pipeline rules as a reader's aggregation (no `system.*`, no other database).
 - **MongoDB:** `{db}` must be one of the app's databases (`403` otherwise). `GET /databases` lists only those.
 - **Object store:** every key must start with the app's prefix and have no empty, `.` or `..` part (`403` otherwise). That covers keys in the path (get, head, put, delete), the body (copy `source` and `target`, `keys` of `POST /delete`, presign `key`) and a listing's `prefix`, which may end in `/`. The bucket's CORS rules (`GET /cors`) are no app's: `403`.
 - **Change log:** the agent is `<title>: <X-Hippo-Agent>`, or the title alone without the header, so an app can't pose as another agent.
@@ -398,7 +398,7 @@ Hippo answers `invalid_grant` here, not RFC 8693's `invalid_request`, so an app 
 **Adding an app.**
 1. Make a long random secret and keep it only in the app's own settings. Its hash: `printf %s "$SECRET" | sha256sum`.
 2. Add the app to `APPS`: name, `title`, `resource`, `mongo`, `prefix` and `secret_sha256`. Push to `main`; Hippo redeploys (bomtree-app only by hand).
-3. A Hippo admin creates the app's collections (`POST /api/v1/mongo/databases/<db>/collections`). The app can't: it acts at write level at most.
+3. The app creates its own collections and indexes when it needs them (`POST /api/v1/mongo/databases/<db>/collections`, `POST …/indexes`), signed in as any person with write or admin level.
 4. The app serves protected-resource metadata that names Hippo as its authorization server, answers `401` with `WWW-Authenticate: Bearer resource_metadata=...` when there is no token, and calls Hippo only with the token it got from the exchange.
 5. People who use the app need a Hippo level (section 5).
 
