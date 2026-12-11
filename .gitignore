@@ -7,8 +7,8 @@ snapshot*/
 .env*
 __pycache__/
 .pytest_cache/
-# Internal Taraz data (sheet links, org map, product details). Kept on this computer only, for the
-# bomtree-app deploy (railway up --no-gitignore); this repo is public.
+# Internal Taraz data (sheet links, org map, product details) from the removed BOMTree page, still on this
+# computer only: never commit it, this repo is public.
 api/app/static/bomtree.html
 api/app/static/tos-launcher.js
 today-dry-run-report.md

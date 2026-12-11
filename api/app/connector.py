@@ -1,11 +1,9 @@
-"""BOMTree as a claude.ai connector (MCP over HTTP at /mcp), with its own OAuth so each person signs in as themselves.
+"""Hippo's own OAuth, so each person signs in to the Hippo connector (hippo.py) and to apps as themselves, and the MCP
+plumbing the Hippo connector answers with.
 
-claude.ai registers itself (/oauth/register), sends the person to /oauth/authorize (BOMTree's Google sign-in, then a
+claude.ai registers itself (/oauth/register), sends the person to /oauth/authorize (Hippo's Google sign-in, then a
 consent screen), and swaps the code for tokens at /oauth/token (PKCE S256). Clients, codes and tokens are signed with
 SECRET_KEY, so nothing is stored; a token stops working when its user is switched off.
-
-Tools: the three Sheets calls the BOMTree page makes (same names and arguments, answered from Postgres), list_tabs to
-find your way, query (read-only SQL) and run_sql (admins).
 """
 import base64
 import hashlib
@@ -15,15 +13,13 @@ import secrets
 import time
 from urllib.parse import urlencode, urlparse
 
-from fastapi import APIRouter, Body, Form, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from psycopg import pq
 from psycopg.rows import tuple_row
 
-from .auth import Ctx
 from .db import tx
-from .routers import sheets
 from .settings import S
 
 router = APIRouter()
@@ -45,10 +41,10 @@ def oauth_error(error, description, status=400):
 
 # Discovery ----------------------------------------------------------------------
 
+# The scope is still called bomtree, from before Hippo: clients were registered with it.
 @router.get("/.well-known/oauth-protected-resource")
-@router.get("/.well-known/oauth-protected-resource/mcp")
 def protected_resource():
-    return {"resource": f"{S.PUBLIC_URL}/mcp", "authorization_servers": [S.PUBLIC_URL],
+    return {"resource": f"{S.PUBLIC_URL}/hippo/mcp", "authorization_servers": [S.PUBLIC_URL],
             "bearer_methods_supported": ["header"], "scopes_supported": ["bomtree"]}
 
 
@@ -168,7 +164,7 @@ def authorize(request: Request, client_id: str = "", redirect_uri: str = "", sta
               "resource": resource[0] if resource else "", "csrf": csrf}
     hidden = "".join(f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in fields.items())
     who, host = html.escape(user["email"]), html.escape(urlparse(redirect_uri).hostname or "")
-    what, reach = "read and change BOMTree and Hippo", "It gets the same rights you have there."
+    what, reach = "read and change Hippo", "It gets the same rights you have there."
     if app:
         a = APPS[app]
         what = f"use <b>{html.escape(a['title'])}</b>"
@@ -261,13 +257,13 @@ def switched_on(uid):
 
 
 CONSENT = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>BOMTree · Allow access</title><style>
+<title>Hippo · Allow access</title><style>
 body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:#F2F5F4;color:#13201E;font:15px/1.5 system-ui,sans-serif}}
 main{{max-width:400px;background:#fff;border:1px solid #D6DFDB;border-radius:14px;padding:26px 24px;display:flex;flex-direction:column;gap:12px}}
 h1{{margin:0;font-size:1.4rem;color:#0B6B66}}p{{margin:0}}.m{{color:#5A6B67;font-size:.9rem}}
 form{{display:flex;gap:8px}}button{{flex:1;padding:10px;border-radius:10px;border:1px solid #D6DFDB;background:#fff;font:inherit;font-weight:600;cursor:pointer}}
 button[value=allow]{{background:#0B6B66;color:#fff;border-color:#0B6B66}}button:focus-visible{{outline:2px solid #A85B0C;outline-offset:2px}}
-</style></head><body><main><h1>BOMTree</h1>
+</style></head><body><main><h1>Hippo</h1>
 <p><b>{client}</b> ({host}) wants to {what} as <b>{who}</b>.</p>
 <p class="m">{reach} Allow only if you started this yourself, from claude.ai or Buzz.</p>
 <form method="post">{hidden}<button name="decision" value="deny">Deny</button><button name="decision" value="allow">Allow</button></form>
@@ -276,49 +272,19 @@ button[value=allow]{{background:#0B6B66;color:#fff;border-color:#0B6B66}}button:
 
 # MCP ----------------------------------------------------------------------------------
 
-RANGE_ARGS = {"spreadsheetId": {"type": "string", "description": "Sheet id: the Index, a family's sheet, or Blueprints (see list_tabs)"},
-              "range": {"type": "string", "description": "A1 range with the tab name, e.g. 'Items'!A:L or 'Lines'!A1:F20"}}
-AGENT = {"agent": {"type": "string", "description": "Who is making the change: your agent name (Blue, Flow ...), or "
-                                                  "'BOMTree page' for the BOMTree page. It is saved with the change. "
-                                                  "Only the agents in hippo.writers may change BOMTree."}}
-WRITE_ARGS = {**RANGE_ARGS, "values": {"type": "array", "items": {"type": "array"}, "description": "Rows of cell values"},
-              "base": {"type": "array", "items": {"type": "array"},
-                       "description": "Optional: the tab's data rows the change was made on. Rows that changed since are not overwritten; they come back as conflicts."},
-              **AGENT}
-TOOLS = [
-    {"name": "list_tabs", "description": "Lists BOMTree's sheets and tabs: the Index sheet, each family's sheet id, and Blueprints. "
-                                         "Use these ids with get_values, update_values and append_values.",
-     "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "get_values", "description": "Reads a tab or range from the BOMTree database, shaped exactly like the Google Sheets "
-                                          "tab it replaced (header row first). Returns {values}.",
-     "inputSchema": {"type": "object", "properties": RANGE_ARGS, "required": ["spreadsheetId", "range"]}},
-    {"name": "update_values", "description": "Writes values into a range of a tab, like Google Sheets, and saves the change in the "
-                                             "BOMTree database: items by Item, BOMs by BOM, Lines by BOM (a changed BOM becomes a new "
-                                             "released version; history is kept), other tabs whole. To change one cell, write just that cell.",
-     "inputSchema": {"type": "object", "properties": WRITE_ARGS, "required": ["spreadsheetId", "range", "values", "agent"]}},
-    {"name": "append_values", "description": "Adds rows at the end of a tab (new items, BOMs, lines, log entries ...).",
-     "inputSchema": {"type": "object", "properties": WRITE_ARGS, "required": ["spreadsheetId", "range", "values", "agent"]}},
-    {"name": "query", "description": "Runs one read-only SQL query on the BOMTree database (schema bomtree: items, boms, bom_versions, "
-                                     "bom_lines, parts, families, audit_log ...; views v_current_lines, v_where_used). At most 500 rows. "
-                                     "For people who may read drafts in every family.",
-     "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]}},
-    {"name": "run_sql", "description": "Admins only: runs SQL that changes data, recorded in the history under you. Prefer the "
-                                       "database's own functions (create_item, start_draft, save_draft_lines, release_direct, "
-                                       "grant_role ...). People are added in the People page (/admin). To change table "
-                                       "structure, use the Hippo connector.",
-     "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}, **AGENT}, "required": ["sql", "agent"]}},
-]
-WRITES = {"update_values", "append_values", "run_sql"}
+AGENT = {"agent": {"type": "string", "description": "Who is making the change: your agent name (Blue, Flow ...). It is "
+                                                  "saved with the change; hippo.writers lists which agents may change "
+                                                  "which schema."}}
 
 
-def bearer_user(authorization, resource=""):
-    """The signed-in person's id. resource is the connector's path after /mcp's own ("" for BOMTree, "/hippo/mcp").
-    A sign-in made for an app ("a") is refused: it is only for the app to swap in the token exchange."""
+def bearer_user(authorization):
+    """The signed-in person's id, from the Hippo connector's token. A sign-in made for an app ("a") is refused: it is
+    only for the app to swap in the token exchange."""
     tok = (authorization or "").removeprefix("Bearer ").strip()
     data = signed("access", tok, ACCESS_SECONDS) if tok else None
     if not data or data.get("a"):
         raise HTTPException(401, "Sign in first", headers={
-            "WWW-Authenticate": f'Bearer resource_metadata="{S.PUBLIC_URL}/.well-known/oauth-protected-resource{resource}"'})
+            "WWW-Authenticate": f'Bearer resource_metadata="{S.PUBLIC_URL}/.well-known/oauth-protected-resource/hippo/mcp"'})
     return data["u"]
 
 
@@ -327,23 +293,6 @@ def app_user(authorization):
     tok = (authorization or "").removeprefix("Bearer ").strip()
     data = signed("app", tok, APP_SECONDS) if tok else None
     return (data["u"], data["a"]) if data and data.get("a") in APPS else None
-
-
-@router.get("/mcp")
-def mcp_get():
-    return Response(status_code=405, headers={"Allow": "POST"})
-
-
-INFO = {"name": "BOMTree", "instructions": "BOMTree's BOMs, items and parts, in the shape of the Google Sheets they came from. "
-                                           "Start with list_tabs, then get_values. Every change names the agent making it "
-                                           "(agent). Only the agents listed in hippo.writers change BOMTree here; the others "
-                                           "read, and ask one of them for changes."}
-
-
-@router.post("/mcp")
-def mcp(body: dict | list = Body(...), authorization: str = Header(None)):
-    uid = bearer_user(authorization)
-    return reply(body, INFO, TOOLS, lambda name, args: call(uid, name, args))
 
 
 def reply(body, info, tools, run):
@@ -374,26 +323,12 @@ def answer(m, info, tools, run):
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
-def call(uid, name, args):
-    with tx() as conn:
-        user = conn.execute("SELECT id, email, name FROM users WHERE id = %s AND active AND NOT is_system", (uid,)).fetchone()
-        if not user:
-            raise HTTPException(401, "Your BOMTree access was switched off")
-        conn.execute("SELECT begin_action(%s, 'App')", (uid,))
-        if name not in TOOL_FN:
-            raise HTTPException(404, f"Unknown tool {name}")
-        if name in WRITES:
-            conn.execute("SELECT set_config('hippo.agent', %s, true)", (agent_of(args),))
-        return TOOL_FN[name](Ctx(conn, user), args)
-
-
 def agent_of(args):
     """Several agents may share one sign-in, so every change names its agent: it goes in the history, and
     hippo.writers (file 7) decides which agents may change which schema."""
     agent = str(args.get("agent") or "").strip()[:80]
     if not agent:
-        raise HTTPException(422, "Say who is making the change: give agent, your agent name (e.g. Blue), "
-                                 "or 'BOMTree page' from the page")
+        raise HTTPException(422, "Say who is making the change: give agent, your agent name (e.g. Blue)")
     return agent
 
 
@@ -412,40 +347,6 @@ def tool_result(run, name, args):
         return {"content": [{"type": "text", "text": msg}], "isError": True}
 
 
-def list_tabs(ctx, _):
-    fams = ctx.conn.execute("SELECT code, legacy_sheet_id FROM families WHERE archived_at IS NULL AND legacy_sheet_id IS NOT NULL "
-                            "ORDER BY code").fetchall()
-    return {"index": {"spreadsheetId": S.INDEX_SHEET_ID, "tabs": list(sheets.INDEX)},
-            "families": [{"family": f["code"], "spreadsheetId": f["legacy_sheet_id"], "tabs": list(sheets.FAMILY)} for f in fams],
-            "blueprints": {"spreadsheetId": S.BLUEPRINTS_SHEET_ID, "tabs": list(sheets.BLUEPRINTS)}}
-
-
-def get_values(ctx, a):
-    ctx.require_read()
-    return sheets.get_values(sheets.Get(spreadsheetId=a["spreadsheetId"], range=a["range"]), ctx)
-
-
-def write(mode):
-    def run(ctx, a):
-        return sheets.write_values(sheets.Put(**{k: a[k] for k in ("spreadsheetId", "range", "values", "base") if k in a}), ctx, mode)
-    return run
-
-
-TX_WORDS = ("begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release", "prepare", "set", "reset",
-            "discard", "lock", "listen", "copy")
-
-
-def one_statement(sql, read_only):
-    """One statement, no transaction control: a second statement could end this transaction and run outside it."""
-    s = (sql or "").strip().rstrip(";").strip()
-    first = s.split(None, 1)[0].lower() if s else ""
-    if not s or ";" in s or first in TX_WORDS:
-        raise HTTPException(422, "Send one SQL statement at a time, without transaction commands")
-    if read_only and first not in ("select", "with", "table", "values", "explain"):
-        raise HTTPException(422, "query only reads: start with SELECT or WITH")
-    return s
-
-
 def sql_rows(conn, sql, limit=500):
     """Runs one statement. It goes as a prepared statement, so Postgres itself refuses a second one after a ';'."""
     if not (sql or "").strip():
@@ -459,22 +360,3 @@ def sql_rows(conn, sql, limit=500):
     rows = cur.fetchmany(limit + 1)
     return {"status": cur.statusmessage, "columns": [c.name for c in cur.description], "rows": rows[:limit],
             "truncated": len(rows) > limit}
-
-
-def query(ctx, a):
-    if not ctx.can("bom.read_draft"):
-        raise HTTPException(403, "query is for people who may read drafts in every family")
-    ctx.conn.execute("SET TRANSACTION READ ONLY")
-    ctx.conn.execute("SET LOCAL statement_timeout = '15s'")
-    return sql_rows(ctx.conn, one_statement(a["sql"], read_only=True))
-
-
-def run_sql(ctx, a):
-    if not ctx.can("admin.manage"):
-        raise HTTPException(403, "run_sql is for BOMTree admins")
-    ctx.conn.execute("SET LOCAL statement_timeout = '30s'")
-    return sql_rows(ctx.conn, one_statement(a["sql"], read_only=False))
-
-
-TOOL_FN = {"list_tabs": list_tabs, "get_values": get_values, "update_values": write("update"),
-           "append_values": write("append"), "query": query, "run_sql": run_sql}

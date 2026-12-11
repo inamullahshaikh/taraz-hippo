@@ -37,12 +37,6 @@ class S:
     S3_REGION = e("AWS_DEFAULT_REGION", "auto")
     S3_URL_STYLE = e("AWS_S3_URL_STYLE", "virtual")      # path or virtual(-host)
 
-    # The Google Sheets the page was written for; the server answers their tabs from Postgres.
-    # Their IDs are set in Railway, not here: the code is in a public repo.
-    INDEX_SHEET_ID = e("INDEX_SHEET_ID", "")
-    BLUEPRINTS_SHEET_ID = e("BLUEPRINTS_SHEET_ID", "")
-    SHEET_TZ = e("SHEET_TZ", "Europe/Istanbul")            # dates are shown as the sheets showed them
-
 
 def startup_problems():
     """Settings that must never reach production."""

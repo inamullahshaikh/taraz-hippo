@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>BOMTree · Sign in</title>
+<title>Hippo · Sign in</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
 <style>
 :root{--paper:#F2F5F4;--surface:#fff;--ink:#13201E;--muted:#5A6B67;--line:#D6DFDB;--teal:#0B6B66;--teal-soft:#E1EFEC;--bad:#B3261E;--bad-soft:#FBE4E2}
@@ -23,8 +23,8 @@ input{padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inher
 </head>
 <body>
 <main>
-  <h1>BOMTree</h1>
-  <p>Sign in with the account your BOMTree admin added.</p>
+  <h1>Hippo</h1>
+  <p>Sign in with the account your Hippo admin added.</p>
   <div class="err" id="err" role="alert" hidden></div>
   <a class="btn" id="google" href="/api/v1/auth/login?provider=google" hidden>Sign in with Google</a>
   <a class="btn" id="microsoft" href="/api/v1/auth/login?provider=microsoft" hidden>Sign in with Microsoft</a>
@@ -38,7 +38,7 @@ input{padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inher
 <script>
 const q = new URLSearchParams(location.search), next = q.get("next") || "/";
 const ERR = {failed: "Sign-in did not finish. Try again.",
-             denied: "This account can't use BOMTree. Ask your BOMTree admin to add your email address."};
+             denied: "This account can't use Hippo. Ask your Hippo admin to add your email address."};
 if (ERR[q.get("error")]) { err.textContent = ERR[q.get("error")]; err.hidden = false; }
 for (const a of [google, microsoft]) a.href += "&next=" + encodeURIComponent(next);
 fetch("/api/v1/auth/config").then(r => r.json()).then(c => {

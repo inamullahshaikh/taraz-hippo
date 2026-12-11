@@ -1,6 +1,6 @@
 """Sign-in with Google or Microsoft, sessions, and the request context (who is asking).
 
-Only people an admin added get in (a row in users, active, with a role), from any email domain. Rules on top:
+Only people an admin added get in (an active row in users), from any email domain. Rules on top:
 a Microsoft account must come from a pinned tenant, and an address at a company domain must come from that
 domain's own Google Workspace (hd), so a personal Google account can't pass for a company one.
 """
@@ -31,13 +31,6 @@ class Ctx:
     def uid(self):
         return self.user["id"]
 
-    def can(self, code, family_id=None):
-        return self.conn.execute("SELECT has_perm(%s, %s, %s) AS ok", (self.uid, code, family_id)).fetchone()["ok"]
-
-    def require_read(self):
-        if not self.can("bom.read_released"):
-            raise HTTPException(403, {"code": "no_role", "message": "You have no role in BOMTree yet. Ask an admin."})
-
 
 def session_uid(request: Request):
     """The signed-in person's id from the session cookie; a session unused for SESSION_HOURS has ended."""
@@ -53,13 +46,10 @@ def session_uid(request: Request):
 def get_ctx(request: Request):
     uid = session_uid(request)
     with tx() as conn:
-        user = conn.execute("SELECT id, email, name FROM users WHERE id = %s AND active AND NOT is_system",
-                            (uid,)).fetchone()
+        user = conn.execute("SELECT id, email FROM users WHERE id = %s AND active AND NOT is_system", (uid,)).fetchone()
         if not user:                  # switched off: signed out at once
             request.session.clear()
             raise HTTPException(401, {"code": "signed_out", "message": "Not signed in"})
-        # changes made on this site are the BOMTree app's (hippo.writers, file 7)
-        conn.execute("SELECT begin_action(%s, 'App'), set_config('hippo.agent', 'BOMTree app', true)", (uid,))
         yield Ctx(conn, user)
 
 
@@ -225,11 +215,3 @@ def dev_login(request: Request, body: DevLogin):
 def logout(request: Request):
     request.session.clear()
     return {"ok": True}
-
-
-@router.get("/me")
-def me(ctx=CTX):
-    roles = ctx.conn.execute("""SELECT ur.role_code AS role, f.code AS family FROM user_roles ur
-                                LEFT JOIN families f ON f.id = ur.family_id WHERE ur.user_id = %s ORDER BY 1, 2""",
-                             (ctx.uid,)).fetchall()
-    return {"user": ctx.user, "roles": roles}

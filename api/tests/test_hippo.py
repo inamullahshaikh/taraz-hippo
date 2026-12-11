@@ -2,18 +2,12 @@
 import psycopg
 
 from conftest import TEST_URL
-from test_connector import sign_in_connector
+from test_connector import rpc, sign_in_connector
 
 
 def one(sql):
     with psycopg.connect(TEST_URL) as c:
         return c.execute(sql).fetchone()
-
-
-def rpc(client, token, method, params=None):
-    r = client.post("/hippo/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
-                    headers={"Authorization": f"Bearer {token}"})
-    return r.json()["result"]
 
 
 def tool(client, token, name, **args):
@@ -34,7 +28,7 @@ def test_discovery(client):
 
 
 def test_app_login_only_records_sign_ins():
-    """A BOMTree admin's SQL runs as the app's login: it must not be able to rewrite who someone is."""
+    """The service's own login (DATABASE_URL) only records sign-ins: it must not be able to rewrite who someone is."""
     with psycopg.connect(TEST_URL) as c:
         c.execute("SET ROLE bomtree_app")
         c.execute("UPDATE hippo.users SET last_login_at = now() WHERE email = 'guest@partner.org'")

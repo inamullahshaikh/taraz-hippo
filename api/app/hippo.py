@@ -1,6 +1,6 @@
 """Hippo: Taraz's shared database. BOMTree is one part of it (schema bomtree); people and the change log are in hippo.
 
-- /hippo/mcp is the Hippo connector for claude.ai, with the same sign-in as BOMTree's. Two tools: query and run_sql.
+- /hippo/mcp is the Hippo connector for claude.ai, signed in through connector.py. Two tools: query and run_sql.
   A person's level in hippo.access (read, write or admin) picks the database login their SQL runs as, so Postgres
   itself enforces it: read only reads, write changes rows, admin owns the tables and may change structure too.
 - /admin is the People page: Hippo admins add people and set their Hippo level and BOMTree roles.
@@ -72,7 +72,7 @@ INFO = {"name": "Hippo", "instructions": (
     "change names the agent making it (agent). hippo.writers lists which agents may change a schema's tables; a "
     "schema not listed there is open to all. After adding a table to a listed schema, run "
     "SELECT hippo.guard_schema('<schema>'). Change bomtree tables with ALTER TABLE; never drop and re-create them, "
-    "because the BOMTree app's rights and audit triggers are on the existing tables. MongoDB documents are reached "
+    "because their grants and audit triggers are on the existing tables. MongoDB documents are reached "
     "with the mongo tool and files in the object store with the storage tool, by the same levels; their changes "
     "are saved at once (no preview) and go in hippo.change_log too.")}
 
@@ -154,17 +154,17 @@ def pick(args, *names):
 
 @router.get("/.well-known/oauth-protected-resource/hippo/mcp")
 def protected_resource():
-    return {**connector.protected_resource(), "resource": f"{S.PUBLIC_URL}/hippo/mcp"}
+    return connector.protected_resource()
 
 
 @router.get("/hippo/mcp")
 def mcp_get():
-    return connector.mcp_get()
+    return Response(status_code=405, headers={"Allow": "POST"})
 
 
 @router.post("/hippo/mcp")
 def mcp(body: dict | list = Body(...), authorization: str = Header(None)):
-    uid = connector.bearer_user(authorization, "/hippo/mcp")
+    uid = connector.bearer_user(authorization)
     return connector.reply(body, INFO, TOOLS, lambda name, args: call(uid, name, args))
 
 
@@ -192,7 +192,7 @@ def level(lvl):
         if app:
             me = for_app(person(app[0]), app[1], request.path_params)
         else:
-            me = person(connector.bearer_user(authorization, "/hippo/mcp") if authorization else session_uid(request))
+            me = person(connector.bearer_user(authorization) if authorization else session_uid(request))
         need(me, lvl)
         return me
     return Depends(check)
@@ -374,8 +374,8 @@ def admin_page(request: Request):
 
 @contextmanager
 def as_admin(ctx):
-    """The page's changes run as hippo_admin: the BOMTree app's own login may only read Hippo levels.
-    The check uses the app's login, so nobody else ever makes the page open an admin connection."""
+    """The page's changes run as hippo_admin: the service's own login (DATABASE_URL) may only read Hippo levels.
+    The check uses that login, so nobody else ever makes the page open an admin connection."""
     if not ctx.conn.execute("SELECT 1 FROM hippo.access WHERE user_id = %s AND level = 'admin'", (ctx.uid,)).fetchone():
         raise HTTPException(403, {"code": "not_admin", "message": "Only Hippo admins can manage people."})
     with connect("admin") as conn, conn.transaction():

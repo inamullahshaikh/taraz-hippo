@@ -10,9 +10,6 @@ from pathlib import Path
 import psycopg
 import pytest
 
-# The 30 Oct tests are for the old 18-table schema; they come back as their code is ported (step 2: editing).
-collect_ignore = ["test_api.py", "test_odoo.py", "test_rbac.py", "test_rules.py"]
-
 REPO = Path(__file__).parent.parent.parent
 BASE = os.environ["DATABASE_URL"]
 TEST_URL = BASE.rsplit("/", 1)[0] + "/bomtree_test"
@@ -20,7 +17,6 @@ SERVER = BASE.split("@", 1)[1].rsplit("/", 1)[0]          # host:port
 # before the app is imported: settings are read once
 os.environ.update(DATABASE_URL=TEST_URL, DEV_LOGIN="1", ENVIRONMENT="local", GOOGLE_CLIENT_ID="test-client",
                   MS_CLIENT_ID="", COMPANY_DOMAINS="taraz.tech",
-                  INDEX_SHEET_ID="sheet-index", BLUEPRINTS_SHEET_ID="sheet-blueprints",
                   **{f"HIPPO_{lvl.upper()}_URL": f"postgresql://hippo_{lvl}:x@{SERVER}/bomtree_test"
                      for lvl in ("read", "write", "admin")})
 
@@ -40,9 +36,9 @@ def pytest_sessionstart(session):
 SEED = """
 SET search_path = bomtree, hippo, public;
 SELECT set_config('bomtree.migration', 'on', false), set_config('bomtree.source', 'Migration', false);
-INSERT INTO families (code, name, legacy_sheet_id) VALUES ('USM', 'USM', 'sheet-usm');
-INSERT INTO items (code, prefix, family_id, level, odoo_code) VALUES
-  ('USM-3IV', 'FG', 1, 'FG', 'P016569'), ('PCBA-USM', 'PCBA', 1, 'SFG', NULL), ('PackA-USM', 'PackA', 1, 'SFG', NULL);
+INSERT INTO families (code, name) VALUES ('USM', 'USM');
+INSERT INTO items (code, prefix, family_id, level) VALUES
+  ('USM-3IV', 'FG', 1, 'FG'), ('PCBA-USM', 'PCBA', 1, 'SFG'), ('PackA-USM', 'PackA', 1, 'SFG');
 INSERT INTO parts (code, mpn) VALUES ('P000001', 'R1K');
 INSERT INTO boms (item_id, option_code, legacy_key, is_default, status) VALUES
   (1, 'Standard', 'USM-3IV', true, 'Active'), (2, 'Standard', 'PCBA-USM', true, 'Active'),
