@@ -321,7 +321,7 @@ curl -s -X POST "$HIPPO/api/v1/storage/presign" -H "$H" -H "$J" -d '{"key": "rep
 
 ## 12. Apps
 
-An app is a separate service that uses the MongoDB and object store APIs (sections 10 and 11) for one signed-in person at a time, limited to its own data. People use it from claude.ai, Claude Code or the Buzz app hub, and sign in at Hippo. The first app is the Uyumsoft connector (`https://uyumsoft-connector-production.up.railway.app/mcp`).
+An app is a separate service that uses the MongoDB and object store APIs (sections 10 and 11) for one signed-in person at a time, limited to its own data. People use it from claude.ai, Claude Code or the Buzz app hub, and sign in at Hippo. The first app is the Uyumsoft connector (`https://uyumsoft-connector-production.up.railway.app/mcp`). The second is the FedEx connector (`https://fedex-connector-production.up.railway.app/mcp`), which keeps shipping labels and records under `fedex/`.
 
 **Registry.** Apps are listed in `APPS` in `api/app/connector.py`, next to `CALLBACKS`:
 

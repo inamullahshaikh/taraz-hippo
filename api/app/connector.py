@@ -78,7 +78,11 @@ def good_redirect(uri):
 APPS = {"uyumsoft": {
     "title": "Uyumsoft connector", "resource": "https://uyumsoft-connector-production.up.railway.app/mcp",
     "mongo": ("uyumsoft",), "prefix": "uyumsoft/",
-    "secret_sha256": "ff5d16ccc31709f2d6890280add874b881286476bc80d24cdaa48227ea47bd75"}}
+    "secret_sha256": "ff5d16ccc31709f2d6890280add874b881286476bc80d24cdaa48227ea47bd75"},
+    "fedex": {
+    "title": "FedEx connector", "resource": "https://fedex-connector-production.up.railway.app/mcp",
+    "mongo": ("fedex",), "prefix": "fedex/",
+    "secret_sha256": "ec948998b17b878a51c5fab19e680240f7f9649fcf454cacb8fc2a28a9de954d"}}
 
 
 def norm(url):
