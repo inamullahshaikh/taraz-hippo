@@ -10,3 +10,6 @@ itsdangerous==2.2.0
 python-multipart==0.0.33
 pymongo==4.20.2
 boto3==1.44.17
+# The SQL route's check (sqlwire.py) reads Postgres's own parse tree. Postgres 18 grammar; upgrade deliberately: syntax
+# a newer pglast knows and this one doesn't is refused, never let through.
+pglast==8.9

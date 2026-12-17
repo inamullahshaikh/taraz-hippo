@@ -1,6 +1,9 @@
 """All settings come from the environment (Railway service variables; a local .env never goes in Git)."""
 import os
 
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
 e = os.environ.get
 
 
@@ -27,6 +30,11 @@ class S:
     HIPPO_READ_URL = e("HIPPO_READ_URL", "")
     HIPPO_WRITE_URL = e("HIPPO_WRITE_URL", "")
     HIPPO_ADMIN_URL = e("HIPPO_ADMIN_URL", "")
+    # SQL for apps with their own Postgres login (sql.py, HIPPO_API.md section 12a)
+    SQL_PORT = int(e("SQL_PORT", "8001"))                   # private network only: never a domain on it; 0 = off
+    BOMAPP_DATABASE_URL = e("BOMAPP_DATABASE_URL", "")      # BOMapp's login (file 11); only Hippo holds its password
+    BOMAPP_SECRET_SHA256 = e("BOMAPP_SECRET_SHA256", "")    # SHA-256 of BOMapp's client secret (a,b while it changes)
+    BOMAPP_DEV_SECRET_SHA256 = e("BOMAPP_DEV_SECRET_SHA256", "")   # the same for BOMapp on a laptop (bomapp-dev)
     # MongoDB and the object store (a Railway bucket; the AWS_* names are the ones its credentials come under).
     # Their APIs answer 503 until these are set: in Railway, references to the MongoDB service and the bucket.
     MONGO_URL = e("MONGO_URL", "")
@@ -51,4 +59,11 @@ def startup_problems():
         out.append("no sign-in provider: set GOOGLE_CLIENT_ID or MS_CLIENT_ID")
     if S.MS_CLIENT_ID and not S.MS_TENANT_IDS:
         out.append("MS_TENANT_ID is required with MS_CLIENT_ID")
+    if S.BOMAPP_DATABASE_URL:
+        try:
+            user = conninfo_to_dict(S.BOMAPP_DATABASE_URL).get("user")
+        except psycopg.Error:
+            user = None
+        if user != "bomapp":
+            out.append("BOMAPP_DATABASE_URL must log in as bomapp (file 11), never as one of Hippo's own logins")
     return out

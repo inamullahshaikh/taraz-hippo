@@ -7,11 +7,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import auth, connector, hippo, mongo, storage
+from . import auth, connector, hippo, mongo, sql, storage
 from .db import pool
 from .settings import S, startup_problems
 
 log = logging.getLogger("bomtree")
+log.setLevel(logging.INFO)            # INFO lines too: the SQL port starting, each SQL commit that names a person
+log.addHandler(logging.StreamHandler())
 STATIC = Path(__file__).parent / "static"
 
 
@@ -21,7 +23,9 @@ async def lifespan(app):
     if problems:   # refuse to serve production with settings that would let the wrong people in
         raise RuntimeError("Unsafe settings for " + S.ENVIRONMENT + ": " + "; ".join(problems))
     pool.open()
+    await sql.start()      # SQL_PORT: SQL for apps on the private network
     yield
+    sql.stop()
     pool.close()
 
 
@@ -48,6 +52,7 @@ app.include_router(connector.router)   # /oauth/*, /.well-known/*: sign-in for t
 app.include_router(hippo.router)       # /hippo/mcp: the Hippo connector; /admin: the People page
 app.include_router(mongo.router)       # /api/v1/mongo: MongoDB
 app.include_router(storage.router)     # /api/v1/storage: the object store (a Railway bucket)
+app.include_router(sql.router)         # /api/v1/sql: SQL apps on a laptop; private apps only on SQL_PORT (sql.py)
 for part in (mongo, storage):          # their refusals as clear 4xx answers, not 500s
     for exc in part.ERRORS:
         app.add_exception_handler(exc, part.error)
@@ -67,4 +72,6 @@ def signin():
 def health():
     with pool.connection() as conn:
         conn.execute("SELECT 1")
+    if sql.down():         # an SQL app is set up but its port is not listening: keep the old deploy live
+        return JSONResponse({"ok": False}, 503)
     return {"ok": True}
