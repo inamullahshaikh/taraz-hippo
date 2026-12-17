@@ -18,6 +18,7 @@ This repository is public, so it holds no internal Taraz data: passwords and key
 | `8_bt_no.sql` | Each item's permanent number (`items.bt_no`, BT-0001 ...); once set it never changes | Once, after file 7 (safe to run again) |
 | `9_buzz.sql`, `9_buzz_check.sql` | The Buzz chat archive (schema `buzz`), and the check of who may read and write it | Once per database, as `postgres` (safe to run again) |
 | `10_uyumsoft.sql` | The Uyumsoft e-fatura archive (schema `uyumsoft`) | Once per database, as `postgres` (safe to run again) |
+| `11_bomapp.sql`, `11_bomapp_check.sql` | BOMapp, the BOMTree app: its schema `bomapp`, the role `bomapp_app` and its grants; the check, run as the login `bomapp` | Once per database, as `postgres` (safe to run again); the check as `bomapp` |
 | `HIPPO_API.md` | Everything the Hippo service answers, for other apps, agents and MCP clients | |
 | `api/` | The Hippo service (FastAPI) and its tests | Deployed as the Railway service `Hippo` |
 
@@ -38,11 +39,12 @@ The service answers:
 | `/oauth/*`, `/.well-known/*` | Hippo's own OAuth, for the connector and for apps |
 | `/admin`, `/api/v1/hippo/people` | The People page |
 | `/api/v1/mongo`, `/api/v1/storage` | MongoDB and the object store, as REST APIs |
+| `/api/v1/sql` | SQL for apps with their own Postgres login (BOMapp), on port 8001 of the private network |
 | `/signin`, `/api/v1/auth/*` | Sign-in with Google (or Microsoft, for the tenants in `MS_TENANT_ID`) |
 | `/` | Goes to `/admin` |
 | `/health` | `{"ok": true}` when the database answers |
 
-The code is in `api/app/`: `main.py` puts the parts together, `auth/` signs people in, `connector.py` is Hippo's OAuth (with `CALLBACKS`, the return addresses it accepts, and `APPS`, the apps) and the MCP plumbing, `hippo.py` is the Hippo connector and the People page, `mongo.py` and `storage.py` are the MongoDB and object store APIs and the connector's tools for them, `db.py` is the service's own connection pool, and `settings.py` reads every setting from the environment. HIPPO_API.md describes every endpoint.
+The code is in `api/app/`: `main.py` puts the parts together, `auth/` signs people in, `connector.py` is Hippo's OAuth (with `CALLBACKS`, the return addresses it accepts, and `APPS`, the apps) and the MCP plumbing, `hippo.py` is the Hippo connector and the People page, `mongo.py` and `storage.py` are the MongoDB and object store APIs and the connector's tools for them, `sql.py` and `sqlwire.py` are SQL for apps (with `SQL_APPS`, the apps), `db.py` is the service's own connection pool, and `settings.py` reads every setting from the environment. HIPPO_API.md describes every endpoint.
 
 Some names are from before Hippo. The OAuth scope and the session cookie are still called `bomtree`, so existing connectors and sessions keep working. The service's own database login (`DATABASE_URL`) is still `bomtree_app`: it looks people up and records sign-ins, while each person's SQL runs as the login of their Hippo level (below).
 
@@ -63,6 +65,7 @@ Hippo's Postgres is one database. BOMTree is one part of it, the `bomtree` schem
 - **Agents** (file 7). Several agents can share one person's sign-in, so every change made through the connector names its agent (`agent`). The name is kept in `bomtree.audit_log.agent` and `hippo.change_log.agent`. `hippo.writers` lists which agents may change a schema's tables; a schema with no rows there is open to every agent. `bomtree` lists `Blue`, `BOMTree page` and `BOMTree app` (the last two are the names the removed app used). It is not a lock (agents name themselves); it stops honest mistakes. Changes made without an agent name (psql, scripts, the People page) are not checked. A Hippo admin changes the list with `run_sql` (`INSERT INTO hippo.writers VALUES ('<schema>', '<agent>')`), and after adding a table to a listed schema runs `SELECT hippo.guard_schema('<schema>')` so the new table is checked too.
 - **MongoDB and the object store** (`/api/v1/mongo`, `/api/v1/storage`; see HIPPO_API.md). REST APIs, signed in with the connector's OAuth token or the session cookie, by the same levels: read reads; write changes documents and files; admin also changes structure (databases, collections, indexes, any MongoDB command, a whole folder of files, the bucket's CORS rules). MongoDB runs as one login, so Hippo checks the level, not MongoDB. Every change goes in `hippo.change_log` before it runs (if the log can't be written, nothing changes); a change that fails gets a second row, because part of it may have happened. The connector offers the same as its `mongo` and `storage` tools (changes name their agent).
 - **Apps** (see HIPPO_API.md). An app is a separate service that people sign in to with Hippo's OAuth; the first is the Uyumsoft connector. The app swaps the person's token for its own (a token exchange) and then reaches only its own MongoDB databases and bucket keys, through the REST APIs. Apps are listed in `APPS` in `api/app/connector.py`.
+- **SQL apps** (HIPPO_API.md section 12a). An app with its own Postgres login, such as BOMapp (`bomapp`, file 11), sends its SQL to Hippo, which runs it as that login; only Hippo holds the password. One WebSocket is one transaction, and every statement is checked first. They are listed in `SQL_APPS` in `api/app/sql.py` (see SQL for apps below).
 - **Limits.** A call stops after 60 s. A structure change that waits more than 2 s for a busy table gives up, instead of holding up everyone behind it. Each level's login may hold 20 connections. Logins, superuser-only extensions and event triggers stay with `postgres`.
 - **Safety.** Sign-in codes go only to the return addresses in `CALLBACKS` (`api/app/connector.py`): claude.ai's connector callback and Taraz's Buzz app hub, through which Buzz agents use Hippo, or an app on the person's own computer (`http://localhost` or `127.0.0.1`), such as Claude Code. The service's own login (`bomtree_app`) may not change people or their Hippo levels, only record sign-ins. So these change only in the People page or through a Hippo admin's `run_sql` (`hippo_admin` owns `hippo.users` and `hippo.access`); the service's login can still change BOMTree roles (`bomtree.user_roles`, file 3). Hippo admins can drop anything, so backups matter (see Backups below).
 - **Never wipe and reload BOMTree.** Other schemas (`processing`, since 25 Nov 2026) point at BOMTree's items, BOMs and parts by ID, so BOMTree's rows must always be changed in place, keeping their IDs. Never `TRUNCATE ... CASCADE`: it would empty those schemas too.
@@ -196,6 +199,21 @@ A daily job (Railway, its own project) copies every e-fatura into `uyumsoft.invo
 - Run `10_uyumsoft.sql` as `postgres`, as file 9: `psql $env:BOMTREE_DB -X -v ON_ERROR_STOP=1 -1 -f 10_uyumsoft.sql`.
 - Then the login, once, in psql as `postgres`: `CREATE ROLE uyumsoft_sync LOGIN CONNECTION LIMIT 2 IN ROLE uyumsoft_writer;` and `\password uyumsoft_sync`. The job's `HIPPO_URL` is the TCP proxy address with this login, over TLS.
 
+### SQL for apps (BOMapp, file 11)
+
+BOMapp, the BOMTree app, is the Railway service `bomapp` in this project. It never connects to Postgres: its SQL goes to Hippo's SQL route (`/api/v1/sql`, HIPPO_API.md section 12a), which runs it as the login `bomapp`. Only Hippo's variable `BOMAPP_DB_PASSWORD` holds that password; BOMapp holds only its client secret (`HIPPO_CLIENT_SECRET`), whose SHA-256 is Hippo's `BOMAPP_SECRET_SHA256`.
+
+- **File 11** (done on live on 17 Dec 2026) and the login `bomapp`: as the header of `11_bomapp.sql` says, then `11_bomapp_check.sql` as `bomapp`. BOMapp keeps a byte-for-byte copy of file 11 and of `api/app/sqlwire.py`: change them here, then copy them there.
+- **Port 8001.** Hippo serves the route for BOMapp on port 8001 (`SQL_PORT`), which only Railway's private network reaches. Never put a domain or a TCP proxy on port 8001. The public domain serves it only to BOMapp on a laptop (`bomapp-dev`), with its own secret. `/health` answers `503` while BOMapp is set up and port 8001 is not listening, so such a deploy never goes live.
+- **Deploys.** Every Hippo deploy cuts BOMapp's open transactions (they get "try again"), so deploy outside 06:00-14:00 UTC, when BOMTree is written most.
+- **The `bomapp` password.** Set by `postgres` and kept only in Hippo's `BOMAPP_DB_PASSWORD` (and your password manager: the check file needs it). To change it, in a quiet hour:
+  1. Make a long random hex password: `$b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object { $_.ToString('x2') })`.
+  2. On Hippo, set `BOMAPP_DB_PASSWORD` to it, without deploying yet.
+  3. In psql as `postgres` (`docker run --rm -it postgres:18 psql $env:BOMTREE_DB -X`): `\password bomapp`. Only a SCRAM verifier reaches the server.
+  4. Deploy Hippo at once. Open connections stay signed in; until the new deploy is live (a minute or two), BOMapp's transactions that need a new connection get "try again". Then `/health` must answer 200, and Hippo's log must show no `password authentication failed`.
+- **BOMapp's client secret.** `C:\Python314\python.exe -I api\sql_keys.py`, logged in to Railway (`railway login`), makes a new one, sets it on `bomapp` and its SHA-256 on Hippo, and shows neither; then deploy Hippo, then `bomapp` (about a minute of "try again"). For no gap, put both hashes in `BOMAPP_SECRET_SHA256`, comma-separated, until `bomapp` runs with the new secret, then remove the old one.
+- **BOMapp on a laptop** (live data): `C:\Python314\python.exe -I api\sql_keys.py dev <file>` sets the SHA-256 of a new secret as Hippo's `BOMAPP_DEV_SECRET_SHA256` and writes the secret into `<file>` (without a file it prints it once). Deploy Hippo. The laptop's `DATABASE_URL` is `postgresql+hippo://bomapp-dev:<that secret>@<Hippo's domain>`; it holds no database password.
+
 ## Setting up the Hippo service
 
 1. **MongoDB and the bucket**, in the same Railway project as Postgres: a `MongoDB` service (Railway's MongoDB template, EU West, private network only) and a bucket `hippo-files` (region `ams`). MongoDB has no TLS, so never add Public Access to it.
@@ -220,9 +238,13 @@ A daily job (Railway, its own project) copies every e-fatura into `uyumsoft.invo
     AWS_ACCESS_KEY_ID=${{hippo-files.ACCESS_KEY_ID}}
     AWS_SECRET_ACCESS_KEY=${{hippo-files.SECRET_ACCESS_KEY}}
     AWS_DEFAULT_REGION=${{hippo-files.REGION}}
+    RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30
+    BOMAPP_DB_PASSWORD=<the bomapp password: set by postgres with \password, kept only here>
+    BOMAPP_DATABASE_URL=postgresql://bomapp:${{BOMAPP_DB_PASSWORD}}@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/${{Postgres.PGDATABASE}}
+    BOMAPP_SECRET_SHA256, BOMAPP_DEV_SECRET_SHA256    (set by api/sql_keys.py)
     ```
 
-    Without the `HIPPO_*` ones the connector and the People page stay off; without `MONGO_URL` and the `AWS_*` ones, the MongoDB and object store APIs answer 503. In production the service won't start with an unsafe setting: a short or default `SECRET_KEY`, `DEV_LOGIN=1`, no sign-in provider, or `MS_CLIENT_ID` without `MS_TENANT_ID`. The other settings (Microsoft sign-in: `MS_CLIENT_ID`, `MS_CLIENT_SECRET`, `MS_TENANT_ID`; `COMPANY_DOMAINS`, `SESSION_HOURS`, `AWS_S3_URL_STYLE`) are in `api/app/settings.py`.
+    Without the `HIPPO_*` ones the connector and the People page stay off; without `MONGO_URL` and the `AWS_*` ones, the MongoDB and object store APIs answer 503; without the `BOMAPP_*` ones, BOMapp's SQL is refused (see SQL for apps). Leave `SQL_PORT` unset (8001), and never put a domain or a TCP proxy on port 8001. In production the service won't start with an unsafe setting: a short or default `SECRET_KEY`, `DEV_LOGIN=1`, no sign-in provider, `MS_CLIENT_ID` without `MS_TENANT_ID`, or a `BOMAPP_DATABASE_URL` that does not log in as `bomapp`. The other settings (Microsoft sign-in: `MS_CLIENT_ID`, `MS_CLIENT_SECRET`, `MS_TENANT_ID`; `COMPANY_DOMAINS`, `SESSION_HOURS`, `AWS_S3_URL_STYLE`) are in `api/app/settings.py`.
 
     Don't change `PUBLIC_URL` once connectors use it, nor serve Hippo on a second domain: clients send their Hippo address as `resource` on every refresh (see Apps in HIPPO_API.md), Hippo answers `invalid_target` to any other origin, and each existing connector then has to be added again.
 3. In Google Cloud, add `<PUBLIC_URL>/api/v1/auth/callback` to the OAuth client's authorized redirect URIs.
@@ -242,6 +264,7 @@ DATABASE_URL=postgresql://postgres:x@localhost:55432/postgres MONGO_URL=mongodb:
 
 - Every run drops and rebuilds the database `bomtree_test` from files 1–3 and 5–8, and gives the logins `hippo_read`, `hippo_write` and `hippo_admin` the password `x`. Logins are server-wide, so use a Postgres of your own, never Hippo's.
 - Without `MONGO_URL` the MongoDB tests are skipped. The object store tests run against moto, a local S3 from `requirements-dev.txt`.
+- `conftest.py` sets `SQL_PORT=0`, so the test app opens no SQL port. `test_sql.py` runs file 11 on `bomtree_test` and makes the login `bomapp` with the password `x` (a server-wide login: one more reason to use your own Postgres). Its listener test opens a free port and checks `[::1]` too when IPv6 is on; in Docker, run the tests with `--sysctl net.ipv6.conf.all.disable_ipv6=0`, or that half is skipped.
 
 ## Backups
 

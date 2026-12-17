@@ -1,6 +1,6 @@
 # Hippo API reference
 
-Everything the Hippo server answers, for connecting another app, agent or MCP client. Taken from the code in `api/app/` (`main.py`, `connector.py`, `hippo.py`, `mongo.py`, `storage.py`, `auth/`) and the SQL files.
+Everything the Hippo server answers, for connecting another app, agent or MCP client. Taken from the code in `api/app/` (`main.py`, `connector.py`, `hippo.py`, `mongo.py`, `storage.py`, `sql.py`, `sqlwire.py`, `auth/`) and the SQL files.
 
 ## 1. Where
 
@@ -12,17 +12,19 @@ Hippo's base URL is `https://hippo-production-76cdc1ed.up.railway.app`. The serv
 | `/oauth/*`, `/.well-known/*` | OAuth 2.1 server for the Hippo connector and for apps (section 12) | none |
 | `/api/v1/mongo/...` | **MongoDB** REST API (section 10) | OAuth bearer token or session cookie |
 | `/api/v1/storage/...` | **Object store** REST API (section 11) | OAuth bearer token or session cookie |
+| `/api/v1/sql` | **SQL for apps** with their own Postgres login (section 12a): a WebSocket, one transaction each. Private apps reach it only on port 8001 of Railway's private network | the app's client secret |
 | `/api/v1/auth/...`, `/api/v1/hippo/people` | sign-in, and the People page's REST (section 9) | none for sign-in; session cookie for `/api/v1/hippo/people` |
 | `/admin` | People page (Hippo admins) | session cookie |
 | `/signin`, `/` | sign-in page; `/` goes to `/admin` | none |
-| `/health` | `{"ok": true}` when the database answers | none |
+| `/health` | `{"ok": true}` when the database answers; `503` when an SQL app is set up but port 8001 is not listening (section 12a) | none |
 
 ## 2. Ways in
 
 1. **MCP + OAuth** (recommended). A person signs in once with Google (or Microsoft) and the client then acts as that person, with that person's rights. Any MCP client that supports remote HTTP servers with OAuth works.
 2. **REST with a session cookie.** Only usable from a browser on the same site (the cookie is `SameSite=Lax`). It's meant for Hippo's own pages. The MongoDB and object store APIs (sections 10 and 11) also take the OAuth bearer token from section 3, so apps and scripts that sign in themselves can use them. Agents that reach Hippo through the Hippo connector use its `mongo` and `storage` tools instead (section 5).
-3. **A dedicated Postgres login.** For machine-to-machine work with no person, such as the Buzz archiver (`buzz_archiver`, file 9). The database owner creates the login and grants it a schema. There are no API keys.
+3. **A dedicated Postgres login.** For machine-to-machine work with no person, such as the Buzz archiver (`buzz_archiver`, file 9). The database owner creates the login and grants it a schema. Besides the SQL apps of section 12a, there are no API keys.
 4. **An app** (section 12). A separate service, such as the Uyumsoft connector, that people sign in to with Hippo's OAuth. It uses the MongoDB and object store APIs for that person, limited to its own data.
+5. **An app with its own Postgres login** (section 12a), such as BOMapp. Its SQL goes through Hippo's SQL route, which runs it as the app's login; only Hippo holds that login's password.
 
 ## 3. Sign-in (OAuth 2.1)
 
@@ -370,6 +372,95 @@ Hippo answers `invalid_grant` here, not RFC 8693's `invalid_request`, so an app 
 3. The app creates its own collections and indexes when it needs them (`POST /api/v1/mongo/databases/<db>/collections`, `POST …/indexes`), signed in as any person with write or admin level.
 4. The app serves protected-resource metadata that names Hippo as its authorization server, answers `401` with `WWW-Authenticate: Bearer resource_metadata=...` when there is no token, and calls Hippo only with the token it got from the exchange.
 5. People who use the app need a Hippo level (section 5).
+
+## 12a. SQL for apps: `/api/v1/sql`
+
+An app with its own Postgres login (its own numbered SQL file, such as file 11 for BOMapp) reaches Postgres only here. Hippo logs in as that login, whose password only Hippo's variables hold, and checks every statement before it runs. The first such app is BOMapp, the BOMTree app (login `bomapp`). Its driver (`backend/app/db/hippo.py` in BOMapp) sits under SQLAlchemy, and it keeps a byte-for-byte copy of `api/app/sqlwire.py`, so change the two together.
+
+**Where.**
+- `ws://${{Hippo.RAILWAY_PRIVATE_DOMAIN}}:8001/api/v1/sql` (port `SQL_PORT`) serves every SQL app. Port 8001 has no domain, so only services in Hippo's Railway project reach it. Never put a domain or a TCP proxy on it.
+- `wss://<Hippo's domain>/api/v1/sql` serves only apps that are not `private`, such as BOMapp on a laptop (`bomapp-dev`).
+
+BOMapp's `DATABASE_URL` is `postgresql+hippo://bomapp:${{HIPPO_CLIENT_SECRET}}@${{Hippo.RAILWAY_PRIVATE_DOMAIN}}:8001`; on a laptop, `postgresql+hippo://bomapp-dev:<its secret>@<Hippo's domain>`.
+
+**Sign-in.** The upgrade request carries `Authorization: Basic base64("<app>:<client secret>")`. These are refused before the handshake (HTTP 403; close 1008 before accept), with nothing more said: an unknown app, a wrong secret, and a private app on the public port.
+
+**One socket is one transaction.**
+- The socket gets one pooled connection, as the app's login. Its session starts with `statement_timeout=60s`, `lock_timeout=2s`, `idle_in_transaction_session_timeout=60s` and `hippo.agent=<the app's agent>`, given as startup options, so `RESET` and `DISCARD` keep them.
+- The first statement opens the transaction. Only a `commit` frame commits.
+- Everything else rolls back: a `rollback` frame, the socket closing, 60 s with no frame (close `4408`), and Hippo stopping.
+
+**Frames.** Text frames of JSON, at most 64 MiB each way. Each client frame gets exactly one reply, in order.
+
+| Client | Reply |
+|---|---|
+| `{"op":"execute","sql":"<one statement, $1..$n>","params":[...]}` | `{"ok":true,"status":"SELECT 3","rowcount":3,"columns":[["id",20],...] or null,"rows":[[...],...] or null}` |
+| `{"op":"many","sql":"...","params":[[...],[...]]}` | `{"ok":true,"status":"UPDATE 1","rowcount":<total>,"columns":null,"rows":null}` |
+| `{"op":"commit"}` | `{"ok":true,"status":"COMMIT"}`, then close 1000. A failed transaction is rolled back instead (`"status":"ROLLBACK"`), as psycopg's commit does. |
+| `{"op":"rollback"}` | `{"ok":true,"status":"ROLLBACK"}`, then close 1000 |
+
+**Errors.** `{"ok":false,"error":{<diag>},"open":true|false}`.
+- `<diag>` holds psycopg's `Diagnostic` field names in lower case (`sqlstate`, `message_primary`, `message_detail`, `constraint_name` ...): whichever Postgres sent. Hippo's own refusals carry only `sqlstate` and `message_primary`.
+- `open:true`: the transaction still exists. After a failed statement only `ROLLBACK TO SAVEPOINT`, `rollback` or a `commit` (which rolls back) are useful.
+- `open:false`: the transaction is over, and Hippo closes the socket.
+
+**Values.**
+- JSON types travel as they are: null, bool, int, float (`NaN` and `Infinity` as bare tokens: Python's `json` on both ends), str, lists for arrays, and dicts and lists for `json`/`jsonb` results.
+- Every other type is a tagged object `{"\u0000": "<tag>", "v": <payload>}`. No Postgres text or jsonb can hold NUL, so data is never taken for a tag. The tags: `numeric` (`str(Decimal)`), `datetime`, `date`, `time` (ISO format), `interval` (`[days, seconds, microseconds]`), `uuid`, `bytea` (base64), and `json` and `jsonb` for parameters (psycopg's `Json`/`Jsonb`, rebuilt on Hippo).
+- Anything else is refused with `0A000`.
+- Each column is `[name, Postgres type OID]`.
+
+**Statements.** Exactly one statement, of one of these kinds: `SELECT` (`VALUES` and `TABLE` included), `INSERT`, `UPDATE`, `DELETE`, `SHOW`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`. Each is checked on Postgres's own parse tree (pglast):
+- no `SELECT ... INTO`;
+- no `INSERT`, `UPDATE`, `DELETE` or `MERGE` anywhere in it (CTEs included) on a relation named `pg_*` or in `pg_catalog` or `information_schema` (so not `UPDATE pg_settings`);
+- `set_config` only as `set_config('bomtree.user_id', '', true)` or `set_config('bomtree.source', <any>, true)`;
+- none of: `query_to_xml*`, `cursor_to_xml*`, `ts_stat`, `ts_rewrite` (they run SQL text); `pg_advisory*` and `pg_try_advisory*` without `_xact_`; `lo_*`, `dblink*`; `pg_notify`, `pg_sleep*`, `pg_cancel_backend`, `pg_terminate_backend`.
+
+A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and nothing ran. Everything else is the login's grants (the app's SQL file).
+
+**Limits.**
+
+| Limit | What happens |
+|---|---|
+| Postgres's statement timeout, 60 s | The statement fails with `57014`. |
+| Hippo's own cap, 65 s | Hippo cancels the statement (`57014`). |
+| 64 MiB a frame | `54000`. A `SELECT` is read in chunks and stops at the budget, which cancels it and leaves the transaction failed. |
+| Frames over 8 MiB | They hold one of 2 big-transfer slots for the whole of Hippo, waiting up to 10 s, else `53300`. |
+| Slots per app (`bomapp` 7, `bomapp-dev` 2) | A socket waits up to 2 s for one, then its first frame gets `53300`, `open:false`. |
+
+**Hippo's own codes.**
+
+| Code | Meaning |
+|---|---|
+| `42501`, `42601` | refused |
+| `53300` | busy |
+| `54000` | too big |
+| `08006` | Hippo can't reach the database as the app's login, or the connection broke |
+| `08P01` | a bad frame (the socket closes) |
+| `0A000` | a value with no wire form |
+
+**Commit backstop.** Before `COMMIT`, Hippo reads `hippo.agent` (and `bomtree.user_id`, for its log). If the agent is not the app's, Hippo rolls back and answers `42501`, `open:false`.
+
+**Registry.** SQL apps are listed in `SQL_APPS` in `api/app/sql.py`:
+
+| Field | |
+|---|---|
+| the key | the app's name, the user name in its `Authorization`: `bomapp` |
+| `title` | in Hippo's messages and log: `BOMapp` |
+| `url` | the setting with the app's login URL: `BOMAPP_DATABASE_URL` |
+| `hashes` | the setting with the SHA-256 (hex) of its client secret; two, comma-separated, while it changes: `BOMAPP_SECRET_SHA256` |
+| `agent` | every session's `hippo.agent`, checked against `hippo.writers` (section 7): `BOMTree app` |
+| `slots` | transactions at once, and the size of its connection pool: 7 |
+| `private` | `True`: only on port 8001 |
+
+`bomapp-dev` is BOMapp on a laptop: the same login and agent, its own secret (`BOMAPP_DEV_SECRET_SHA256`), 2 slots, and not private. One Hippo holds at most 9 `bomapp` connections, so a deploy's overlap stays within the login's 20.
+
+**Adding an SQL app.**
+1. Its numbered SQL file (its schema, a NOLOGIN role and that role's grants), run as `postgres`. Then its login, once, in psql as `postgres`: `CREATE ROLE <login> LOGIN CONNECTION LIMIT <n> IN ROLE <role>;` and `\password <login>`, which sends only a SCRAM verifier. The password goes only into Hippo's variable `<APP>_DB_PASSWORD`, nowhere else.
+2. A line in `SQL_APPS`, and its `<APP>_DATABASE_URL` and `<APP>_SECRET_SHA256` in `api/app/settings.py`, with a `startup_problems` check that the URL logs in as the app's login, never one of Hippo's own. The `set_config` rule (`SETTABLE` in `sqlwire.py`) is BOMTree's; an app that needs other settings makes it per app.
+3. On Hippo: `<APP>_DATABASE_URL=postgresql://<login>:${{<APP>_DB_PASSWORD}}@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/${{Postgres.PGDATABASE}}`.
+4. Its client secret: `api/sql_keys.py` makes BOMapp's, sets it on the app's service and only its SHA-256 on Hippo, and never shows it. Copy it for another app.
+5. Deploy Hippo, then the app. Every Hippo deploy cuts the open transactions of every SQL app (they get `08006`, "try again"), so deploy in a quiet hour.
 
 ## 13. Errors
 
