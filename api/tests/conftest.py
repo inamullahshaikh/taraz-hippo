@@ -16,7 +16,7 @@ TEST_URL = BASE.rsplit("/", 1)[0] + "/bomtree_test"
 SERVER = BASE.split("@", 1)[1].rsplit("/", 1)[0]          # host:port
 # before the app is imported: settings are read once
 os.environ.update(DATABASE_URL=TEST_URL, DEV_LOGIN="1", ENVIRONMENT="local", GOOGLE_CLIENT_ID="test-client",
-                  MS_CLIENT_ID="", COMPANY_DOMAINS="taraz.tech",
+                  MS_CLIENT_ID="", COMPANY_DOMAINS="taraz.tech", SQL_PORT="0",   # test apps open no SQL port
                   **{f"HIPPO_{lvl.upper()}_URL": f"postgresql://hippo_{lvl}:x@{SERVER}/bomtree_test"
                      for lvl in ("read", "write", "admin")})
 
