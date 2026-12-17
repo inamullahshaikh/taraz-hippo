@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import decimal
 import hashlib
+import logging
 import math
 import socket
 import threading
@@ -198,6 +199,12 @@ REFUSED = [
     "CREATE TEMP TABLE t(i int)", "SELECT 1 INTO TEMP t", "DO $$ BEGIN END $$", "COMMIT", "BEGIN", "SELECT 1; SELECT 2",
     "LISTEN x", "COPY bomtree.items TO STDOUT", "PREPARE p AS SELECT 1", "",
     "/* /* */ SELECT */ SET LOCAL bomtree.user_id = 42",          # C's bypass: a nested comment hides the SET
+    # x.fn and (x).fn call fn(x): ts_stat runs SQL text (the security review's way to set_config anything)
+    "SELECT ('SELECT set_config(''hippo.agent'',''Blue'',true)::tsvector'::text).ts_stat",
+    "SELECT x.ts_stat FROM unnest(ARRAY['SELECT set_config(''hippo.agent'',''Blue'',true)::tsvector']) x",
+    "SELECT (1).pg_advisory_lock", "SELECT (0.01::float8).pg_sleep", "SELECT (-1).lo_creat",
+    "SELECT x.set_config FROM (SELECT 1) x", "SELECT (1).\"PG_SLEEP\"",
+    "SELECT pg_logical_emit_message(false, 'x', 'y')", "SELECT pg_reload_conf()", "SELECT ts_stat('SELECT 1')",
     "select 1 frm x",
 ]
 UNTOUCHED = ("SELECT current_user, current_setting('statement_timeout'), current_setting('hippo.agent'), "
@@ -250,7 +257,8 @@ def test_agent_survives_the_pool_reset(private, monkeypatch):
 # 7. Who gets in, and on which port ---------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("headers", [{}, auth("bomapp", "wrong"), auth("nobody", "s"), auth("bomapp-dev", "s"),
-                                     {"Authorization": "Bearer s"}, {"Authorization": "Basic not*base64"}])
+                                     {"Authorization": "Bearer s"}, {"Authorization": "Basic not*base64"},
+                                     {"Authorization": "Basic \u00e9\u00e9".encode("latin-1")}])   # not ASCII: no 500
 def test_refused_before_the_handshake(private, headers):
     with pytest.raises(WebSocketDisconnect) as e, private.websocket_connect(URL, headers=headers):
         pass
@@ -307,6 +315,19 @@ def test_busy(private, monkeypatch):
         assert call(first, "rollback")["status"] == "ROLLBACK"
 
 
+def test_a_busy_socket_still_ends(private, monkeypatch):
+    """Frames before every IDLE don't keep a transaction (and its locks) open past TX_LIFE."""
+    monkeypatch.setattr(sqlwire, "TX_LIFE", 1)
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        assert call(ws, "execute", "UPDATE bomtree.parts SET mpn = 'LONG' WHERE code = 'P000001'")["rowcount"] == 1
+        with pytest.raises(WebSocketDisconnect) as e:
+            for _ in range(20):
+                time.sleep(0.3)
+                call(ws, "execute", "SELECT 1")
+        assert e.value.code == 4408
+    assert settled() and returned() and mpn() == "R1K"
+
+
 # 11-12. Limits ---------------------------------------------------------------------------------------------------
 
 def test_statement_cap(private, monkeypatch):
@@ -325,38 +346,142 @@ def test_result_over_the_frame_budget(private, monkeypatch):
     monkeypatch.setattr(sqlwire, "MAX_FRAME", 1000)
     with private.websocket_connect(URL, headers=BOMAPP) as ws:
         out = call(ws, "execute", "SELECT repeat('x', 2000)")
-        assert out["error"]["sqlstate"] == "54000" and out["open"] is True
-        call(ws, "rollback")
+        assert out["error"]["sqlstate"] == "54000" and out["open"] is False       # rolled back, the socket closes
     assert once(private, "SELECT repeat('x', 900)")["rows"] == [["x" * 900]]
 
 
-def test_big_frames_wait_for_a_slot(private, monkeypatch):
+def test_changes_that_return_rows_are_read_row_by_row(private, monkeypatch):
+    """Every statement goes through the row-by-row budget, RETURNING and data-modifying CTEs too (the review measured
+    gigabytes from one small frame before); status, count and columns still come from Postgres's closing result."""
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        out = call(ws, "execute", "UPDATE bomtree.parts SET mpn = mpn WHERE code = 'P000001' RETURNING code")
+        assert (out["status"], out["rowcount"], out["rows"]) == ("UPDATE 1", 1, [["P000001"]])
+        out = call(ws, "execute", "UPDATE bomtree.parts SET mpn = mpn WHERE false RETURNING code, mpn")
+        assert (out["status"], out["rowcount"], out["rows"]) == ("UPDATE 0", 0, [])
+        assert [name for name, _ in out["columns"]] == ["code", "mpn"]
+        out = call(ws, "execute", "UPDATE bomtree.parts SET mpn = 'ROWS' WHERE code = 'P000001'")
+        assert (out["status"], out["rowcount"], out["columns"], out["rows"]) == ("UPDATE 1", 1, None, None)
+    monkeypatch.setattr(sqlwire, "MAX_FRAME", 1000)
+    for big in ("UPDATE bomtree.parts SET mpn = 'BIG' RETURNING repeat('x', 2000)",
+                ("WITH u AS (UPDATE bomtree.parts SET mpn = 'BIG' RETURNING code) SELECT repeat('x', 600) FROM u, "
+                 "generate_series(1, 5)")):
+        with private.websocket_connect(URL, headers=BOMAPP) as ws:
+            assert call(ws, "execute", "SELECT 1")["ok"]
+            out = call(ws, "execute", big)
+            assert out["error"]["sqlstate"] == "54000" and out["open"] is False, big   # rolled back, socket closed
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_text()
+        assert settled() and mpn() == "R1K"
+
+
+def test_result_limits_before_values_become_python(private, monkeypatch):
+    """Rows, values (array and json elements) and escaped JSON are counted on the raw row, before psycopg loads it;
+    many takes only plain changes (it is not read row by row)."""
+    for name, value, sql_text in (("ROWS", 5, "SELECT g FROM generate_series(1, 10) g"),
+                                  ("VALUES", 50, "SELECT array_fill(1, ARRAY[100])"),
+                                  ("MAX_FRAME", 1000, "SELECT repeat(chr(1), 400)")):   # 400 raw bytes, 2400 as JSON
+        with monkeypatch.context() as m:
+            m.setattr(sqlwire, name, value)
+            with private.websocket_connect(URL, headers=BOMAPP) as ws:
+                out = call(ws, "execute", sql_text)
+                assert out["error"]["sqlstate"] == "54000" and out["open"] is False, name
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        out = call(ws, "many", "SELECT repeat('x', $1)", [[10]])
+        assert out["error"]["sqlstate"] == "42501" and out["open"] is True
+        out = call(ws, "many", "UPDATE bomtree.parts SET mpn = mpn WHERE code = $1 RETURNING code", [["P000001"]])
+        assert out["error"]["sqlstate"] == "42501"
+        call(ws, "rollback")
+    assert settled()
+
+
+def test_a_connection_that_moved_a_big_frame_is_not_reused(private, monkeypatch):
+    """libpq keeps the largest buffer it ever needed: such a connection is closed, not given back."""
+    monkeypatch.setitem(sql.SQL_APPS["bomapp"], "slots", 1)      # a pool of one connection
+    monkeypatch.setattr(sql, "POOLS", {})
+    monkeypatch.setattr(sqlwire, "BIG", 100)
+    try:
+        pids = [once(private, "SELECT pg_backend_pid()")["rows"][0][0]]
+        pids.append(once(private, "SELECT pg_backend_pid(), repeat('x', 200)")["rows"][0][0])   # a big row
+        assert returned()
+        pids.append(once(private, "SELECT pg_backend_pid()")["rows"][0][0])
+        assert pids[0] == pids[1] != pids[2]
+    finally:
+        sql.POOLS["bomapp"].close()
+
+
+def test_big_frames_wait_for_a_slot_of_their_own_app(private, client, monkeypatch):
     monkeypatch.setattr(sqlwire, "BIG", 100)
     monkeypatch.setattr(sqlwire, "BIG_WAIT", 0.1)
-    monkeypatch.setattr(sqlwire, "BIG_SLOTS", threading.BoundedSemaphore(1))
-    sqlwire.BIG_SLOTS.acquire()                    # another socket is moving a big frame
+    for name in ("bomapp", "bomapp-dev"):
+        monkeypatch.setitem(sql.BIG_SLOTS, name, threading.BoundedSemaphore(1))
+    mine = sql.BIG_SLOTS["bomapp"]
+    mine.acquire()                                 # another bomapp socket is moving a big frame
     try:
         with private.websocket_connect(URL, headers=BOMAPP) as ws:
             out = call(ws, "execute", "SELECT $1::text", ["x" * 200])
             assert out["ok"] is False and out["error"]["sqlstate"] == "53300"
             assert out["open"] is False                                    # no transaction had begun
+        assert once(client, "SELECT $1::text", ["x" * 200], headers=DEV)["ok"]   # the laptop's slot is its own
     finally:
-        sqlwire.BIG_SLOTS.release()
+        mine.release()
     assert once(private, "SELECT $1::text", ["x" * 200])["rows"] == [["x" * 200]]   # in and out on one free slot
-    assert sqlwire.BIG_SLOTS.acquire(blocking=False)                                # and given back
+    assert mine.acquire(blocking=False)                                             # and given back
+
+
+def test_too_many_values_or_parameters(private, monkeypatch):
+    monkeypatch.setattr(sqlwire, "VALUES", 50)
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        assert call(ws, "execute", "SELECT 1")["ok"]                       # the transaction is open
+        out = call(ws, "execute", "SELECT $1::text", ["a,b," * 30])        # commas in strings count: on the safe side
+        assert out["error"]["sqlstate"] == "54000" and out["open"] is True
+        call(ws, "rollback")
+    monkeypatch.setattr(sqlwire, "VALUES", 1_000_000)
+    monkeypatch.setattr(sqlwire, "PARAMS", 3)
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        assert call(ws, "execute", "SELECT 1")["ok"]
+        assert call(ws, "execute", "SELECT $1, $2, $3, $4", [1, 2, 3, 4])["error"]["sqlstate"] == "54000"
+        assert call(ws, "many", "SELECT $1, $2, $3, $4", [[1, 2, 3, 4]])["error"]["sqlstate"] == "54000"
+        assert call(ws, "execute", "SELECT $1::int + $2 + $3", [1, 2, 3])["rows"] == [[6]]
+        call(ws, "rollback")
 
 
 # 13. The commit backstop -----------------------------------------------------------------------------------------
 
-def test_commit_backstop(private, monkeypatch):
+@pytest.mark.parametrize("change", ["set_config('hippo.agent', 'Blue', true)",
+                                    "set_config('bomtree.migration', 'on', true)",
+                                    "set_config('bomtree.direct', 'on', true)"])
+def test_commit_backstop(private, monkeypatch, change):
     real = sqlwire.checked
-    monkeypatch.setattr(sqlwire, "checked", lambda s: (None, False) if "hippo.agent" in s else real(s))
+    monkeypatch.setattr(sqlwire, "checked", lambda s: (None, False) if "set_config" in s else real(s))
     with private.websocket_connect(URL, headers=BOMAPP) as ws:
         assert call(ws, "execute", "UPDATE bomtree.parts SET mpn = 'BLUE' WHERE code = 'P000001'")["rowcount"] == 1
-        assert call(ws, "execute", "SELECT set_config('hippo.agent', 'Blue', true)")["rows"] == [["Blue"]]
+        assert call(ws, "execute", f"SELECT {change}")["ok"]
         out = call(ws, "commit")
         assert out["ok"] is False and out["open"] is False and out["error"]["sqlstate"] == "42501"
     assert settled() and mpn() == "R1K"
+
+
+def test_postgres_runs_one_statement_whatever_the_check_lets_by(private, monkeypatch):
+    """The extended protocol for every statement: Postgres refuses a second one itself (the review's way past a check
+    that read the text with standard_conforming_strings on, while the session had it off)."""
+    monkeypatch.setattr(sqlwire, "checked", lambda s: (None, False))
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        out = call(ws, "execute", "UPDATE bomtree.parts SET mpn = 'TWO' WHERE code = 'P000001'; SELECT 1")
+        assert out["error"]["sqlstate"] == "42601" and "multiple commands" in out["error"]["message_primary"]
+        call(ws, "rollback")
+    assert settled() and mpn() == "R1K"
+
+
+def test_a_statement_that_changes_how_sql_is_read_ends_the_transaction(private, monkeypatch):
+    monkeypatch.setattr(sqlwire, "checked", lambda s: (None, False))
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        assert call(ws, "execute", "UPDATE bomtree.parts SET mpn = 'SCS' WHERE code = 'P000001'")["rowcount"] == 1
+        out = call(ws, "execute", "SELECT set_config('standard_conforming_strings', 'off', false)")
+        assert out["ok"] is False and out["open"] is False and out["error"]["sqlstate"] == "42501"
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_text()
+    assert settled() and mpn() == "R1K"
+    assert once(private, "SHOW standard_conforming_strings")["rows"] == [["on"]]     # that connection was not reused
 
 
 # 14. Health and the listener ----------------------------------------------------------------------------------------
@@ -389,10 +514,22 @@ def test_listener_is_dual_stack(monkeypatch):
     finally:
         sql.stop()
     assert not sql.listening()
+    access = logging.getLogger("uvicorn.access")      # the main server's request log is left as it was
+    assert access.propagate and not access.disabled
     with pytest.raises(OSError):
         socket.create_connection(("127.0.0.1", port), timeout=1).close()
     if len(hosts) == 1:
         pytest.skip("no IPv6 here, so [::1] was not checked: see README, Tests")
+
+
+def test_a_wrong_password_shows_at_startup(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, "bomtree")
+    sql.check_logins()
+    assert "the database login bomapp works" in caplog.text
+    caplog.clear()
+    monkeypatch.setattr(S, "BOMAPP_DATABASE_URL", S.BOMAPP_DATABASE_URL.replace("bomapp:x@", "bomapp:wrong-pw@"))
+    sql.check_logins()
+    assert "can't log in to the database (BOMAPP_DATABASE_URL)" in caplog.text and "wrong-pw" not in caplog.text
 
 
 # 15. Settings ----------------------------------------------------------------------------------------------------

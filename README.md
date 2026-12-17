@@ -42,7 +42,7 @@ The service answers:
 | `/api/v1/sql` | SQL for apps with their own Postgres login (BOMapp), on port 8001 of the private network |
 | `/signin`, `/api/v1/auth/*` | Sign-in with Google (or Microsoft, for the tenants in `MS_TENANT_ID`) |
 | `/` | Goes to `/admin` |
-| `/health` | `{"ok": true}` when the database answers |
+| `/health` | `{"ok": true}` when the database answers; `503` when an SQL app is set up but port 8001 is not listening |
 
 The code is in `api/app/`: `main.py` puts the parts together, `auth/` signs people in, `connector.py` is Hippo's OAuth (with `CALLBACKS`, the return addresses it accepts, and `APPS`, the apps) and the MCP plumbing, `hippo.py` is the Hippo connector and the People page, `mongo.py` and `storage.py` are the MongoDB and object store APIs and the connector's tools for them, `sql.py` and `sqlwire.py` are SQL for apps (with `SQL_APPS`, the apps), `db.py` is the service's own connection pool, and `settings.py` reads every setting from the environment. HIPPO_API.md describes every endpoint.
 
@@ -210,7 +210,7 @@ BOMapp, the BOMTree app, is the Railway service `bomapp` in this project. It nev
   1. Make a long random hex password: `$b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object { $_.ToString('x2') })`.
   2. On Hippo, set `BOMAPP_DB_PASSWORD` to it, without deploying yet.
   3. In psql as `postgres` (`docker run --rm -it postgres:18 psql $env:BOMTREE_DB -X`): `\password bomapp`. Only a SCRAM verifier reaches the server.
-  4. Deploy Hippo at once. Open connections stay signed in; until the new deploy is live (a minute or two), BOMapp's transactions that need a new connection get "try again". Then `/health` must answer 200, and Hippo's log must show no `password authentication failed`.
+  4. Deploy Hippo at once. Open connections stay signed in; until the new deploy is live (a minute or two), BOMapp's transactions that need a new connection get "try again". Then the new deploy's log must say `sql bomapp: the database login bomapp works` (Hippo logs in once at startup; a wrong password shows as `can't log in to the database`, while `/health` stays 200 so Hippo's other apps are not held up).
 - **BOMapp's client secret.** `C:\Python314\python.exe -I api\sql_keys.py`, logged in to Railway (`railway login`), makes a new one, sets it on `bomapp` and its SHA-256 on Hippo, and shows neither; then deploy Hippo, then `bomapp` (about a minute of "try again"). For no gap, put both hashes in `BOMAPP_SECRET_SHA256`, comma-separated, until `bomapp` runs with the new secret, then remove the old one.
 - **BOMapp on a laptop** (live data): `C:\Python314\python.exe -I api\sql_keys.py dev <file>` sets the SHA-256 of a new secret as Hippo's `BOMAPP_DEV_SECRET_SHA256` and writes the secret into `<file>` (without a file it prints it once). Deploy Hippo. The laptop's `DATABASE_URL` is `postgresql+hippo://bomapp-dev:<that secret>@<Hippo's domain>`; it holds no database password.
 

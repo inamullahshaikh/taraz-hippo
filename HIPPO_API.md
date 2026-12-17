@@ -388,14 +388,15 @@ BOMapp's `DATABASE_URL` is `postgresql+hippo://bomapp:${{HIPPO_CLIENT_SECRET}}@$
 **One socket is one transaction.**
 - The socket gets one pooled connection, as the app's login. Its session starts with `statement_timeout=60s`, `lock_timeout=2s`, `idle_in_transaction_session_timeout=60s` and `hippo.agent=<the app's agent>`, given as startup options, so `RESET` and `DISCARD` keep them.
 - The first statement opens the transaction. Only a `commit` frame commits.
-- Everything else rolls back: a `rollback` frame, the socket closing, 60 s with no frame (close `4408`), and Hippo stopping.
+- Everything else rolls back: a `rollback` frame, the socket closing, 60 s with no frame or 120 s in all, however busy (close `4408`), and Hippo stopping.
+- Every statement goes to Postgres by the extended protocol, so Postgres itself runs at most one. Around each, Hippo checks the settings Postgres reports (`standard_conforming_strings` on, `client_encoding` UTF8, `is_superuser` off); a change rolls the transaction back and closes the socket, and that connection is closed, never reused.
 
 **Frames.** Text frames of JSON, at most 64 MiB each way. Each client frame gets exactly one reply, in order.
 
 | Client | Reply |
 |---|---|
 | `{"op":"execute","sql":"<one statement, $1..$n>","params":[...]}` | `{"ok":true,"status":"SELECT 3","rowcount":3,"columns":[["id",20],...] or null,"rows":[[...],...] or null}` |
-| `{"op":"many","sql":"...","params":[[...],[...]]}` | `{"ok":true,"status":"UPDATE 1","rowcount":<total>,"columns":null,"rows":null}` |
+| `{"op":"many","sql":"...","params":[[...],[...]]}`: only an `INSERT`, `UPDATE` or `DELETE` without `RETURNING` (else `42501`) | `{"ok":true,"status":"UPDATE 1","rowcount":<total>,"columns":null,"rows":null}` |
 | `{"op":"commit"}` | `{"ok":true,"status":"COMMIT"}`, then close 1000. A failed transaction is rolled back instead (`"status":"ROLLBACK"`), as psycopg's commit does. |
 | `{"op":"rollback"}` | `{"ok":true,"status":"ROLLBACK"}`, then close 1000 |
 
@@ -414,7 +415,8 @@ BOMapp's `DATABASE_URL` is `postgresql+hippo://bomapp:${{HIPPO_CLIENT_SECRET}}@$
 - no `SELECT ... INTO`;
 - no `INSERT`, `UPDATE`, `DELETE` or `MERGE` anywhere in it (CTEs included) on a relation named `pg_*` or in `pg_catalog` or `information_schema` (so not `UPDATE pg_settings`);
 - `set_config` only as `set_config('bomtree.user_id', '', true)` or `set_config('bomtree.source', <any>, true)`;
-- none of: `query_to_xml*`, `cursor_to_xml*`, `ts_stat`, `ts_rewrite` (they run SQL text); `pg_advisory*` and `pg_try_advisory*` without `_xact_`; `lo_*`, `dblink*`; `pg_notify`, `pg_sleep*`, `pg_cancel_backend`, `pg_terminate_backend`.
+- no function named `pg_*` but the transaction's advisory locks (`pg_advisory_xact_lock*`, `pg_try_advisory_xact_lock*`), `pg_backend_pid` and `pg_listening_channels`; none named `lo_*`, `ts_*` (`ts_stat` and `ts_rewrite` run SQL text), `dblink*`, `query_to_xml*` or `cursor_to_xml*`;
+- none of those names, nor `set_config`, as a field: `x.fn` and `(x).fn` call `fn(x)`.
 
 A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and nothing ran. Everything else is the login's grants (the app's SQL file).
 
@@ -424,9 +426,11 @@ A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and not
 |---|---|
 | Postgres's statement timeout, 60 s | The statement fails with `57014`. |
 | Hippo's own cap, 65 s | Hippo cancels the statement (`57014`). |
-| 64 MiB a frame | `54000`. A `SELECT` is read in chunks and stops at the budget, which cancels it and leaves the transaction failed. |
-| Frames over 8 MiB | They hold one of 2 big-transfer slots for the whole of Hippo, waiting up to 10 s, else `53300`. |
-| Slots per app (`bomapp` 7, `bomapp-dev` 2) | A socket waits up to 2 s for one, then its first frame gets `53300`, `open:false`. |
+| 64 MiB a frame | `54000`. Every result (`RETURNING` included) is read one row at a time and measured before it is converted: the JSON it will make, the values in a row (array and json elements included, 1,000,000 at most) and the rows (1,000,000 at most). Past a limit the statement is cancelled and the transaction rolled back (`open:false`). A connection that moved a row or frame over 8 MiB is closed afterwards, not reused. |
+| Frames over 8 MiB | A frame and its reply (in or out over 8 MiB) hold one of the app's own big-transfer slots (`bomapp` 2, `bomapp-dev` 1) until the reply is sent, waiting up to 10 s, else `53300`. A socket that never reads its reply holds up only its own app. |
+| Values | A frame with over 1,000,000 values (counted as `,` `[` `{`, before it is parsed), or a statement with over 65,535 parameters (Postgres's own limit), gets `54000`. |
+| Slots per app (`bomapp` 7, `bomapp-dev` 2) | A socket waits up to 2 s for one before its handshake, then is answered `53300`, `open:false` at once and closed. |
+| WebSocket | No compression; one frame queued per socket. Hippo's memory for SQL apps is bounded by these: about 2 frames of 64 MiB per socket at most. |
 
 **Hippo's own codes.**
 
@@ -438,8 +442,11 @@ A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and not
 | `08006` | Hippo can't reach the database as the app's login, or the connection broke |
 | `08P01` | a bad frame (the socket closes) |
 | `0A000` | a value with no wire form |
+| `XX000` | an error psycopg raised on Hippo's side, with no SQLSTATE from Postgres |
 
-**Commit backstop.** Before `COMMIT`, Hippo reads `hippo.agent` (and `bomtree.user_id`, for its log). If the agent is not the app's, Hippo rolls back and answers `42501`, `open:false`.
+**Commit backstop.** Before `COMMIT`, Hippo reads `hippo.agent`, the audit switches `bomtree.migration`, `bomtree.lines_audited` and `bomtree.direct`, whether the session is still its own login, and `bomtree.user_id` (for its log). If the agent is not the app's, a switch is on, or the login changed, Hippo rolls back and answers `42501`, `open:false`.
+
+**At startup** Hippo logs in once as each SQL app's login: its log says `sql bomapp: the database login bomapp works`, or `can't log in to the database (BOMAPP_DATABASE_URL)` with the reason. `/health` stays 200 either way, so Hippo's other apps never wait on an SQL app's password; the app's sockets get `08006` until it is fixed.
 
 **Registry.** SQL apps are listed in `SQL_APPS` in `api/app/sql.py`:
 
@@ -451,9 +458,10 @@ A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and not
 | `hashes` | the setting with the SHA-256 (hex) of its client secret; two, comma-separated, while it changes: `BOMAPP_SECRET_SHA256` |
 | `agent` | every session's `hippo.agent`, checked against `hippo.writers` (section 7): `BOMTree app` |
 | `slots` | transactions at once, and the size of its connection pool: 7 |
+| `big` | its own frames over 8 MiB at once: 2 |
 | `private` | `True`: only on port 8001 |
 
-`bomapp-dev` is BOMapp on a laptop: the same login and agent, its own secret (`BOMAPP_DEV_SECRET_SHA256`), 2 slots, and not private. One Hippo holds at most 9 `bomapp` connections, so a deploy's overlap stays within the login's 20.
+`bomapp-dev` is BOMapp on a laptop: the same login and agent, its own secret (`BOMAPP_DEV_SECRET_SHA256`), 2 slots, 1 big slot, and not private. One Hippo holds at most 9 `bomapp` connections, so a deploy's overlap stays within the login's 20.
 
 **Adding an SQL app.**
 1. Its numbered SQL file (its schema, a NOLOGIN role and that role's grants), run as `postgres`. Then its login, once, in psql as `postgres`: `CREATE ROLE <login> LOGIN CONNECTION LIMIT <n> IN ROLE <role>;` and `\password <login>`, which sends only a SCRAM verifier. The password goes only into Hippo's variable `<APP>_DB_PASSWORD`, nowhere else.
