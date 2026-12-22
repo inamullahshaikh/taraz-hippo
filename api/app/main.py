@@ -5,6 +5,7 @@ from pathlib import Path
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import auth, connector, hippo, mongo, sql, storage
@@ -33,6 +34,28 @@ app = FastAPI(title="Hippo", lifespan=lifespan, docs_url=None, openapi_url=None,
 # the cookie keeps its old name: a new one would sign everyone out
 app.add_middleware(SessionMiddleware, secret_key=S.SECRET_KEY, session_cookie="bomtree", same_site="lax",
                    https_only=S.ENVIRONMENT != "local", max_age=int(S.SESSION_HOURS * 3600))
+
+
+class BodyLimit(RequestBodyLimitMiddleware):
+    """A request's body is 4 MiB at most, 16 MiB for MongoDB's API (413): FastAPI reads a JSON body whole and parses
+    it, at up to 25 times its size, before any check, /hippo/mcp's sign-in included (10 MB sent by anyone took
+    +268 MB). 4 MiB holds a tool's 1 MB file, escaped. A file sent to PUT /api/v1/storage/objects/... streams to disk
+    under storage.py's own 100 MB limit."""
+    def __init__(self, app):
+        super().__init__(app, 4 << 20)
+        self.mongo = RequestBodyLimitMiddleware(app, 16 << 20)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope.get("method") == "PUT" and path.startswith("/api/v1/storage/objects/"):
+            await self.app(scope, receive, send)
+        elif path.startswith("/api/v1/mongo/"):
+            await self.mongo(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
+
+
+app.add_middleware(BodyLimit)   # added last, so it runs first
 
 
 @app.exception_handler(psycopg.Error)

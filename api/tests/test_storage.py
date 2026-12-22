@@ -136,7 +136,7 @@ def test_links_cors_and_big_files(api):
     assert api("admin", "PUT", "/api/v1/storage/cors", json={"rules": []}).json() == {"rules": []}
     assert api("reader", "GET", "/api/v1/storage/cors").json() == {"rules": []}
 
-    # past 16 MB the upload spools to disk and goes up in parts
+    # past 16 MB the upload spools to disk and goes up as one streamed PUT (storage.UPLOAD)
     big = bytes(range(256)) * (17 * 4096)
     r = api("writer", "PUT", OBJ + "big.bin", content=big)
     assert r.status_code == 201 and r.json()["size"] == len(big)

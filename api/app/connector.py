@@ -19,6 +19,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from psycopg import pq
 from psycopg.rows import tuple_row
 
+from . import sqlwire
 from .db import tx
 from .settings import S
 
@@ -351,16 +352,38 @@ def tool_result(run, name, args):
         return {"content": [{"type": "text", "text": msg}], "isError": True}
 
 
-def sql_rows(conn, sql, limit=500):
-    """Runs one statement. It goes as a prepared statement, so Postgres itself refuses a second one after a ';'."""
+TOOL_BYTES = 1 << 20     # a query's answer at most, as the mongo tool's pages: a model takes far less
+
+
+def sql_rows(conn, sql, limit=500, to_the_end=False):
+    """Runs one statement, reading its rows one at a time as the SQL route does (sqlwire.Cursor): Hippo holds the
+    answer, never the whole result (500 rows of a 2,000,000-row SELECT used to cost ~300 MB). It goes by the extended
+    protocol, so Postgres itself refuses a second statement after a ';'. A query stops after limit rows or TOOL_BYTES
+    (truncated) and Postgres cancels the rest. A change (to_the_end) runs to its end, keeping limit rows, so all of it
+    is done and its status counts every row."""
     if not (sql or "").strip():
         raise HTTPException(422, "Send one SQL statement")
-    cur = conn.cursor(row_factory=tuple_row)
-    cur.execute(sql, prepare=True)
-    if conn.info.transaction_status != pq.TransactionStatus.INTRANS:
+    cur, rows, size, more = sqlwire.Cursor(conn, row_factory=tuple_row), [], 0, False
+    it = cur.checked_rows(sql, None, float("inf") if to_the_end else sqlwire.MAX_FRAME)
+    try:
+        for row, _ in it:
+            if len(rows) == limit or size > TOOL_BYTES:      # the row that crosses TOOL_BYTES still comes, as in mongo
+                more = True
+                if not to_the_end:
+                    break
+            else:
+                rows.append(row)
+                size += len(json.dumps(row, default=str))
+    except sqlwire.Broken:          # a query's row past 64 MiB; a change past the SQL route's 1,000,000 rows or values
+        if to_the_end:
+            raise
+        more = True
+    finally:
+        it.close()                  # stopped early: the statement is cancelled
+    if not more and conn.info.transaction_status != pq.TransactionStatus.INTRANS:
         raise HTTPException(422, "Transaction commands (COMMIT, ROLLBACK ...) are not allowed: each call is one transaction")
+    done = cur.pgresult             # the closing result: a query cut short has none, so no status
+    status = done.command_status.decode() if done is not None and done.command_status else None
     if cur.description is None:
-        return {"status": cur.statusmessage, "rowcount": cur.rowcount}
-    rows = cur.fetchmany(limit + 1)
-    return {"status": cur.statusmessage, "columns": [c.name for c in cur.description], "rows": rows[:limit],
-            "truncated": len(rows) > limit}
+        return {"status": status, "rowcount": -1 if done is None or done.command_tuples is None else done.command_tuples}
+    return {"status": status, "columns": [c.name for c in cur.description], "rows": rows, "truncated": more}

@@ -110,7 +110,7 @@ Runs one read-only statement.
 | `sql` | string, required | one statement |
 
 - **Needs:** `read`.
-- **Returns:** `{status, columns, rows: [[...]], truncated}` with at most 500 rows (`truncated: true` when there were more). A statement with no result set (in `run_sql`: an `INSERT`, `UPDATE` or `DELETE` without `RETURNING`, DDL ...) gives `{status, rowcount}`; a `SELECT` that matches nothing gives `rows: []`.
+- **Returns:** `{status, columns, rows: [[...]], truncated}` with at most 500 rows and about 1 MB (`truncated: true` when there were more). Hippo reads rows one at a time and stops there: a statement still running then is cancelled and has `status: null` (`count(*)` gives the total). A statement with no result set (in `run_sql`: an `INSERT`, `UPDATE` or `DELETE` without `RETURNING`, DDL ...) gives `{status, rowcount}`; a `SELECT` that matches nothing gives `rows: []`.
 - Runs in a `READ ONLY` transaction as `hippo_read`, so it can't read `buzz`.
 
 ### `run_sql`
@@ -132,6 +132,7 @@ Changes data or structure with one statement.
 **Both SQL tools:**
 - One statement per call. A second statement after `;` is refused by Postgres (prepared statement).
 - Each call is one transaction. A statement that ends it (`COMMIT`, `ROLLBACK`, ...) is refused; `SET` and `LOCK` run but last only for that call.
+- Rows come one at a time, and a reply keeps at most 500 rows and about 1 MB (`truncated: true`). `run_sql` runs its statement to the end, so its `status` counts every row; one that returns over 1,000,000 rows is refused and rolled back.
 - Timeouts: `statement_timeout` 60 s, `lock_timeout` 2 s, connect timeout 5 s.
 - Each level's login is limited to 20 connections.
 - Always write `schema.table` (no search path is set).
@@ -418,7 +419,7 @@ BOMapp's `DATABASE_URL` is `postgresql+hippo://bomapp:${{HIPPO_CLIENT_SECRET}}@$
 - no function named `pg_*` but the transaction's advisory locks (`pg_advisory_xact_lock*`, `pg_try_advisory_xact_lock*`), `pg_backend_pid` and `pg_listening_channels`; none named `lo_*`, `ts_*` (`ts_stat` and `ts_rewrite` run SQL text), `dblink*`, `query_to_xml*` or `cursor_to_xml*`;
 - none of those names, nor `set_config`, as a field: `x.fn` and `(x).fn` call `fn(x)`.
 
-A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and nothing ran. Everything else is the login's grants (the app's SQL file).
+A refusal answers `42501` (`42601` for a syntax error, `54000` for a statement over 1 MiB) with `open:true`, and nothing ran. Everything else is the login's grants (the app's SQL file).
 
 **Limits.**
 
@@ -427,10 +428,10 @@ A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and not
 | Postgres's statement timeout, 60 s | The statement fails with `57014`. |
 | Hippo's own cap, 65 s | Hippo cancels the statement (`57014`). |
 | 64 MiB a frame | `54000`. Every result (`RETURNING` included) is read one row at a time and measured before it is converted: the JSON it will make, the values in a row (array and json elements included, 1,000,000 at most) and the rows (1,000,000 at most). Past a limit the statement is cancelled and the transaction rolled back (`open:false`). A connection that moved a row or frame over 8 MiB is closed afterwards, not reused. |
-| Frames over 8 MiB | A frame and its reply (in or out over 8 MiB) hold one of the app's own big-transfer slots (`bomapp` 2, `bomapp-dev` 1) until the reply is sent, waiting up to 10 s, else `53300`. A socket that never reads its reply holds up only its own app. |
-| Values | A frame with over 1,000,000 values (counted as `,` `[` `{`, before it is parsed), or a statement with over 65,535 parameters (Postgres's own limit), gets `54000`. |
+| Frames over 8 MiB | A frame and its reply (in or out over 8 MiB) hold one of the app's own big-transfer slots (`bomapp` 2, `bomapp-dev` 1) until the reply is sent, waiting up to 10 s, else `53300`. A socket that never reads its reply holds up only its own app; on the private SQL port it is cut off after 60 s. |
+| Values | A frame with over 1,000,000 values (counted as `,` `[` `{`, before it is parsed), a statement with over 65,535 parameters (Postgres's own limit), or over 1 MiB of SQL text (values go as parameters), gets `54000`. |
 | Slots per app (`bomapp` 7, `bomapp-dev` 2) | A socket waits up to 2 s for one before its handshake, then is answered `53300`, `open:false` at once and closed. |
-| WebSocket | No compression; one frame queued per socket. Hippo's memory for SQL apps is bounded by these: about 2 frames of 64 MiB per socket at most. |
+| WebSocket | No compression; one frame queued per socket. Hippo's memory for SQL apps follows from these: a transfer over 8 MiB costs Hippo about 6 times its size while it runs (a 60 MB reply about 360 MB), so one app at all its limits comes to about 2.5 GB. |
 
 **Hippo's own codes.**
 
@@ -480,7 +481,7 @@ A refusal answers `42501` (`42601` for a syntax error) with `open:true`, and not
 | 409 | a conflict in a database rule (`BT409`), a duplicate person, a MongoDB duplicate key, or a collection that already exists |
 | 422 | bad input, a check or unique violation, or another database rule (`BT4xx`); for MongoDB, anything it refused |
 | 408 | an upload through Hippo took over 15 minutes to arrive (use an upload link) |
-| 413 | an upload through Hippo over 100 MB (use an upload link) |
+| 413 | a request body over 4 MiB (16 MiB for MongoDB's API); an upload through Hippo (`PUT /objects`) over 100 MB (use an upload link) |
 | 502 | the object store refused for its own reasons |
 | 503 | Hippo logins not set on the server (`HIPPO_*_URL`); MongoDB or the object store not set up or not reachable; or busy (8 calls already running, see `Retry-After`) |
 | 504 | MongoDB took longer than 60 s; if it was a change, part of it may have happened (the change log says what was tried) |

@@ -15,7 +15,6 @@ import json
 import logging
 from contextlib import contextmanager, nullcontext
 from datetime import timezone
-from functools import cache
 from typing import Literal
 
 import bson
@@ -30,7 +29,7 @@ from pymongo.errors import (BulkWriteError, CollectionInvalid, ConfigurationErro
                             ServerSelectionTimeoutError)
 
 from . import connector
-from .hippo import ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, pick, run_tool
+from .hippo import ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, once, pick, run_tool
 from .settings import S
 
 log = logging.getLogger("bomtree")
@@ -38,6 +37,7 @@ RESERVED = ("admin", "config", "local")
 MAX_DOCS = 1000
 MAX_BYTES = 32 << 20
 TOOL_BYTES = 1 << 20     # a connector tool's page: a model takes far less than a REST client
+TOOL_BATCH = 101         # a tool page's batches: 1001 documents (up to 16 MiB) decoded for a 1 MB page cost +30 MB
 MAX_MS = 60_000
 DB = "/databases/{db}"
 COLL = DB + "/collections/{coll}"
@@ -59,7 +59,7 @@ router = APIRouter(prefix="/api/v1/mongo",
                    route_class=busy_limited("MongoDB", 8, bad_input=(TypeError, ValueError, ArithmeticError)))
 
 
-@cache
+@once
 def client():
     if not S.MONGO_URL:
         raise HTTPException(503, "MongoDB is not set up on this server yet (MONGO_URL)")
@@ -135,8 +135,9 @@ def brief(value, cut=None):
 
 
 def documents(docs):
-    """Inserted or replaced documents in the log: every _id, then their contents, cut at 4000 characters."""
-    return brief([d.get("_id") for d in docs]) + "\n" + brief(docs, 4000)
+    """Inserted or replaced documents in the log: every _id, then their contents, cut at 4000 characters. Each takes
+    at least 12 of them ({"_id": 1}, ), so the first 400 fill the cut: the rest are never serialized."""
+    return brief([d.get("_id") for d in docs]) + "\n" + brief(docs[:400], 4000)
 
 
 def database(db):
@@ -409,7 +410,7 @@ def aggregated(db, coll, body: Aggregate, request, me, cap=None):
             changes(f"mongo aggregate {writes[0]}", f"{db}.{coll}", brief(pipeline))
             c.aggregate(pipeline, **kw).close()
         return out({"documents": [], "more": False})
-    return page(c.aggregate(pipeline, batchSize=MAX_DOCS + 1, **kw), MAX_DOCS, cap)
+    return page(c.aggregate(pipeline, batchSize=TOOL_BATCH if cap else MAX_DOCS + 1, **kw), MAX_DOCS, cap)
 
 
 # Changing documents --------------------------------------------------------------------------

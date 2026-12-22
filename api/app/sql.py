@@ -107,6 +107,8 @@ async def start():
                 if socket.has_dualstack_ipv6() else socket.create_server(("0.0.0.0", S.SQL_PORT)))
     except OSError as e:
         return log.error("sql: can't listen on port %s: %s", S.SQL_PORT, e)
+    if hasattr(socket, "TCP_USER_TIMEOUT"):   # Linux: an app that stops reading for 60 s is cut off (its sockets inherit
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 60_000)   # it), so its slot and connection come back
     server = uvicorn.Server(uvicorn.Config(private_app, lifespan="off", log_config=None,  # no deflate: a tiny frame
                                            ws_max_size=sqlwire.MAX_FRAME + (1 << 20),    # would inflate to 64 MiB;
                                            ws_per_message_deflate=False, ws_max_queue=1))  # one frame queued a socket

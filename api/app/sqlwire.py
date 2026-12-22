@@ -148,10 +148,15 @@ def refused_field(field):
 
 def _check(sql):
     from pglast.parser import ParseError, parse_sql_json   # here: BOMapp's driver imports this file for the codec only
+    if len(sql) > 1 << 20:     # the parse tree costs ~390 bytes a byte of SQL: 1 MiB of SQL took +342 MiB to check
+        return ("54000", "a statement over 1 MiB: send less (values go as parameters)"), False
     try:
-        stmts = json.loads(parse_sql_json(sql)).get("stmts", [])
+        tree = parse_sql_json(sql)
     except ParseError as e:
         return ("42601", f"syntax error: {e}"), False
+    if len(tree) > 8 << 20:    # its JSON; Python's dicts of it take ~10 times as much
+        return ("54000", "a statement too big to check: send less"), False
+    stmts = json.loads(tree).get("stmts", [])
     if len(stmts) != 1:
         return ("42501", "send exactly one statement"), False
     tree = stmts[0]["stmt"]
@@ -349,6 +354,7 @@ async def serve(ws, pool, agent, name, big_slots=None):
             try:
                 out, done = await run_in_threadpool(step, conn, frame, agent, name, held)
                 await ws.send_text(out)
+                frame = out = None     # not held (up to 2 x 64 MiB) through the wait for the next frame
             finally:
                 held.close()
             if done:

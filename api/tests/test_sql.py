@@ -224,6 +224,15 @@ def test_refused(private, bad):
         call(ws, "rollback")
 
 
+def test_a_statement_over_1_mib_is_refused_unparsed(private):
+    """sqlwire._check: its parse tree costs ~390 bytes a byte of SQL, so a text over 1 MiB is never parsed."""
+    with private.websocket_connect(URL, headers=BOMAPP) as ws:
+        out = call(ws, "execute", "SELECT " + "true OR " * 150_000 + "true")   # 1.2 MB, and no , [ { for VALUES to count
+        assert out["ok"] is False and out["open"] is True and out["error"]["sqlstate"] == "54000"
+        assert call(ws, "execute", "SELECT 1")["rows"] == [[1]]
+        call(ws, "rollback")
+
+
 # 6. What BOMapp's SQL needs passes ---------------------------------------------------------------------------------
 
 def test_allowed_forms(private):

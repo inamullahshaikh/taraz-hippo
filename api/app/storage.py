@@ -16,13 +16,13 @@ import mimetypes
 import tempfile
 from datetime import timezone
 from email.utils import format_datetime
-from functools import cache
 from typing import Literal
 from urllib.parse import quote
 
 import anyio
 import boto3
 from boto3.exceptions import Boto3Error
+from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -31,7 +31,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import connector
-from .hippo import ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, inside, need, pick, run_tool
+from .hippo import (ADMIN, MORE_TOOLS, READ, TOOLS, WRITE, Busy, arg, busy_limited, changed, inside, need, once, pick,
+                    run_tool)
 from .settings import S
 
 router = APIRouter(prefix="/api/v1/storage", route_class=busy_limited("The object store", 8))
@@ -39,9 +40,11 @@ log = logging.getLogger("bomtree")
 MAX_UPLOAD = 100 << 20           # through Hippo; bigger files go up through an upload link, straight to the bucket
 # Links work without signing in until they expire, even after the person is switched off: kept short
 LINK_SECONDS = {"GET": 86400, "PUT": 3600}
+# one streamed PUT: boto3's default sends 8 MB parts, up to 10 read into memory on 10 threads (+107 MB for 100 MB)
+UPLOAD = TransferConfig(multipart_threshold=MAX_UPLOAD + 1)
 
 
-@cache
+@once
 def s3():
     if not (S.S3_ENDPOINT and S.S3_BUCKET and S.S3_KEY_ID and S.S3_SECRET):
         raise HTTPException(503, "Object storage is not set up on this server yet (AWS_* variables)")
@@ -178,7 +181,7 @@ def put(me, request, key, f, size, ctype):
     client, old = s3(), existing(key)
     with changed(me, request) as changes:
         changes("storage replace" if old else "storage put", key, f"{size} bytes, {ctype}{was(old)}")
-        client.upload_fileobj(f, S.S3_BUCKET, key, ExtraArgs={"ContentType": ctype})
+        client.upload_fileobj(f, S.S3_BUCKET, key, ExtraArgs={"ContentType": ctype}, Config=UPLOAD)
     return old is not None
 
 

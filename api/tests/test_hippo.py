@@ -233,3 +233,49 @@ def test_people_page(client):
     assert client.post("/api/v1/hippo/people", json={**me, "active": False}).status_code == 409
     assert "new.person@partner.org" in one("SELECT statement FROM hippo.change_log WHERE command = 'people' "
                                            "ORDER BY id DESC LIMIT 1")[0]
+
+
+def test_big_results_cost_only_the_answer(client):
+    """query reads row by row and stops at 500 rows or about 1 MB; run_sql reads to the end, so its count is every
+    row, keeping 500. Neither holds the whole result in Hippo (connector.sql_rows)."""
+    reader, writer = token(client, "reader@taraz.tech"), token(client, "writer@taraz.tech")
+    r = tool(client, reader, "query", sql="SELECT g FROM generate_series(1, 2000000) g")["structuredContent"]
+    assert len(r["rows"]) == 500 and r["rows"][-1] == [500] and r["truncated"]
+    wide = tool(client, reader, "query", sql="SELECT repeat('x', 10000) FROM generate_series(1, 500)")["structuredContent"]
+    assert wide["truncated"] and 90 <= len(wide["rows"]) <= 105                  # about 1 MB
+    p = tool(client, writer, "run_sql", sql="SELECT g FROM generate_series(1, 600) g", reason="r", agent="Claude")
+    p = p["structuredContent"]
+    assert p["status"] == "SELECT 600" and len(p["rows"]) == 500 and p["truncated"] and p["saved"] is False
+    assert tool(client, reader, "query", sql="SELECT 1 WHERE false")["structuredContent"]["rows"] == []
+    assert "Transaction commands" in tool(client, reader, "query", sql="COMMIT")["content"][0]["text"]
+
+
+def test_a_client_is_built_once_in_a_burst():
+    """hippo.once: 12 first calls at once build one client; functools.cache alone let each build its own."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.hippo import once
+    built = []
+
+    @once
+    def make():
+        built.append(1)
+        time.sleep(0.05)
+        return object()
+    with ThreadPoolExecutor(12) as pool:
+        got = set(map(id, pool.map(lambda _: make(), range(12))))
+    assert len(built) == 1 and len(got) == 1
+    make.cache_clear()
+    make()
+    assert len(built) == 2
+
+
+def test_bodies_are_capped_before_they_are_read(client):
+    """main.BodyLimit: 4 MiB, 16 MiB for MongoDB's API, before any sign-in (uploads: tests/test_storage.py)."""
+    def post(path, mib):
+        body = b"[" + b"{}," * ((mib << 20) // 3) + b"{}]"
+        return client.post(path, content=body, headers={"Content-Type": "application/json"}).status_code
+    assert post("/hippo/mcp", 5) == 413
+    find = "/api/v1/mongo/databases/d/collections/c/find"
+    assert post(find, 5) == 401 and post(find, 17) == 413                      # read, then refused for no sign-in

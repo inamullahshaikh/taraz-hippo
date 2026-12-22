@@ -12,6 +12,7 @@ import json
 import logging
 import threading
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, unquote
@@ -77,7 +78,7 @@ INFO = {"name": "Hippo", "instructions": (
     "are saved at once (no preview) and go in hippo.change_log too.")}
 
 TOOLS = [
-    {"name": "query", "description": "Runs one read-only SQL statement on Hippo and returns at most 500 rows. "
+    {"name": "query", "description": "Runs one read-only SQL statement on Hippo and returns at most 500 rows (about 1 MB). "
                                      "For everyone with Hippo access.",
      "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]}},
     {"name": "run_sql", "description": "Changes Hippo with one SQL statement. People with write access change rows; admins "
@@ -102,6 +103,19 @@ class Notes:
     def __init__(self, agent, reason=None, books_note=None):
         self.headers = {k: quote(str(v)) for k, v in (("x-hippo-agent", agent), ("x-hippo-reason", reason),
                                                       ("x-hippo-books-note", books_note)) if v}
+
+
+def once(make):
+    """functools.cache for a client every thread shares, built once. With cache alone, calls that miss together each
+    build their own: on 17 Dec 2026 a burst of storage calls built several S3 clients (~14 MB each, 12 at once kept
+    ~90 MB, measured), and the process kept the memory until the next deploy."""
+    make, lock = cache(make), threading.Lock()
+
+    def get():
+        with lock:
+            return make()
+    get.cache_clear = make.cache_clear
+    return get
 
 
 class Busy:
@@ -353,7 +367,7 @@ def call(uid, name, args):
         with connect(me["level"]) as conn:
             with conn.transaction():
                 acting_as(conn, uid, me["email"], agent)
-                out = connector.sql_rows(conn, args.get("sql"))
+                out = connector.sql_rows(conn, args.get("sql"), to_the_end=True)   # a preview counts every row too
                 if args.get("confirm") is not True:
                     out.update(saved=False, note="Preview: nothing was saved. Show the person, then call again with confirm: true.")
                     raise psycopg.Rollback()
