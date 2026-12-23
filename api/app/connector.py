@@ -88,8 +88,8 @@ APPS = {"uyumsoft": {
     "bomapp": {
     "title": "BOMapp connector", "resource": "https://bomapp-production.up.railway.app/mcp",
     "mongo": ("bomapp",), "prefix": "bomapp/", "secret_sha256": S.BOMAPP_SECRET_SHA256,
-    "note": "Through BOMapp it also changes BOMapp's own code on GitHub, which then goes live, if BOMapp lists you "
-            "as one of its code editors."}}
+    "note": "Through BOMapp it also reads and changes BOMTree's BOMs with your BOMTree roles, and, if BOMapp lists "
+            "you as one of its code editors, changes BOMapp's own code on GitHub, which then goes live."}}
 
 
 def norm(url):
