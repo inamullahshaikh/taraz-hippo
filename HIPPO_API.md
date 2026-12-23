@@ -324,7 +324,7 @@ curl -s -X POST "$HIPPO/api/v1/storage/presign" -H "$H" -H "$J" -d '{"key": "rep
 
 ## 12. Apps
 
-An app is a separate service that uses the MongoDB and object store APIs (sections 10 and 11) for one signed-in person at a time, limited to its own data. People use it from claude.ai, Claude Code or the Buzz app hub, and sign in at Hippo. The first app is the Uyumsoft connector (`https://uyumsoft-connector-production.up.railway.app/mcp`). The second is the FedEx connector (`https://fedex-connector-production.up.railway.app/mcp`), which keeps shipping labels and records under `fedex/`.
+An app is a separate service that uses the MongoDB and object store APIs (sections 10 and 11) for one signed-in person at a time, limited to its own data. People use it from claude.ai, Claude Code or the Buzz app hub, and sign in at Hippo. The first app is the Uyumsoft connector (`https://uyumsoft-connector-production.up.railway.app/mcp`). The second is the FedEx connector (`https://fedex-connector-production.up.railway.app/mcp`), which keeps shipping labels and records under `fedex/`. The third is BOMapp's connector (`https://bomapp-production.up.railway.app/mcp`): with the client secret BOMapp's SQL login already uses (`BOMAPP_SECRET_SHA256`, section 12a), it lets BOMapp's code editors change BOMapp's code from claude.ai; it uses no Hippo data through its token.
 
 **Registry.** Apps are listed in `APPS` in `api/app/connector.py`, next to `CALLBACKS`:
 
@@ -335,7 +335,8 @@ An app is a separate service that uses the MongoDB and object store APIs (sectio
 | `resource` | the app's MCP address |
 | `mongo` | the MongoDB databases it reaches: `("uyumsoft",)` |
 | `prefix` | the start of every bucket key it reaches: `uyumsoft/` |
-| `secret_sha256` | the SHA-256 of its client secret, in hex. The secret itself is only in the app's own settings (`HIPPO_CLIENT_SECRET` for the Uyumsoft connector). |
+| `secret_sha256` | the SHA-256 of its client secret, in hex; two, comma-separated, while the secret changes. The secret itself is only in the app's own settings (`HIPPO_CLIENT_SECRET` for the Uyumsoft connector). |
+| `note` | optional: more for the consent screen, about what the app itself does with the sign-in |
 
 **1. Sign-in for an app (RFC 8707).** The MCP client signs in as in section 3 and sends `resource=<the app's address>` to `/oauth/authorize` and `/oauth/token`. Hippo reads it like this:
 - No `resource`, or any address on Hippo's own origin (`PUBLIC_URL`): a token for all of Hippo, as in section 3.
@@ -351,7 +352,7 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=uyumsoft&cl
 &subject_token=<the person's token>&subject_token_type=urn:ietf:params:oauth:token-type:access_token
 ```
 
-The reply is `{"access_token", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": 900, "scope": "uyumsoft"}`. The app's token lasts 15 minutes and has no refresh token; the app exchanges again.
+The reply is `{"access_token", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": 900, "scope": "uyumsoft", "email": "<who signed in>"}`. `email` lets the app decide what the person may do in the app itself. The app's token lasts 15 minutes and has no refresh token; the app exchanges again.
 
 | Error | When |
 |---|---|

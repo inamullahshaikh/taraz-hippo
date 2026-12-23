@@ -160,7 +160,14 @@ def test_token_exchange(client, monkeypatch):
     assert r.headers["cache-control"] == "no-store"          # it carries a token
     body = r.json()
     t2 = body.pop("access_token")
-    assert body == {"issued_token_type": ACCESS, "token_type": "Bearer", "expires_in": 900, "scope": "testapp"}
+    assert body == {"issued_token_type": ACCESS, "token_type": "Bearer", "expires_in": 900, "scope": "testapp",
+                    "email": "writer@taraz.tech"}                 # who signed in, for the app's own rights
+    two = {**TEST_APP, "secret_sha256": f" {hashlib.sha256(b'new').hexdigest()} , {TEST_APP['secret_sha256'].upper()}"}
+    monkeypatch.setitem(connector.APPS, "testapp", two)           # "a,b" while the secret changes: either works
+    assert exchange(client, t1).status_code == 200 and exchange(client, t1, client_secret="new").status_code == 200
+    monkeypatch.setitem(connector.APPS, "testapp", {**TEST_APP, "secret_sha256": " , "})     # none set: none works
+    assert exchange(client, t1, client_secret="").json()["error"] == "invalid_client"
+    monkeypatch.setitem(connector.APPS, "testapp", TEST_APP)
     assert client.post("/hippo/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},   # T2 is no connector token
                        headers={"Authorization": f"Bearer {t2}"}).status_code == 401
     assert exchange(client, t2).json()["error"] == "invalid_grant"

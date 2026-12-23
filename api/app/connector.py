@@ -83,7 +83,13 @@ APPS = {"uyumsoft": {
     "fedex": {
     "title": "FedEx connector", "resource": "https://fedex-connector-production.up.railway.app/mcp",
     "mongo": ("fedex",), "prefix": "fedex/",
-    "secret_sha256": "ec948998b17b878a51c5fab19e680240f7f9649fcf454cacb8fc2a28a9de954d"}}
+    "secret_sha256": "ec948998b17b878a51c5fab19e680240f7f9649fcf454cacb8fc2a28a9de954d"},
+    # BOMapp's connector: the same client secret as BOMapp's SQL login (sql.py), "a,b" while it changes
+    "bomapp": {
+    "title": "BOMapp connector", "resource": "https://bomapp-production.up.railway.app/mcp",
+    "mongo": ("bomapp",), "prefix": "bomapp/", "secret_sha256": S.BOMAPP_SECRET_SHA256,
+    "note": "Through BOMapp it also changes BOMapp's own code on GitHub, which then goes live, if BOMapp lists you "
+            "as one of its code editors."}}
 
 
 def norm(url):
@@ -175,7 +181,7 @@ def authorize(request: Request, client_id: str = "", redirect_uri: str = "", sta
         what = f"use <b>{html.escape(a['title'])}</b>"
         reach = html.escape(f"It reaches only MongoDB database {', '.join(a['mongo'])} and the files under "
                             f"{a['prefix']} in Hippo. There it may create, change and remove collections and files "
-                            f"if you may change Hippo, or only read them if you may only read.")
+                            f"if you may change Hippo, or only read them if you may only read. {a.get('note', '')}")
     return HTMLResponse(CONSENT.format(client=html.escape(client["n"]), host=host, what=what, who=who, reach=reach,
                                        hidden=hidden))
 
@@ -242,23 +248,27 @@ def token(response: Response, grant_type: str = Form(...), code: str = Form(""),
 
 def exchange(client_id, client_secret, subject_token, subject_token_type):
     """RFC 8693: an app (client_id, with its secret) swaps the token a person signed in to it with (made for that
-    app) for its own: 15 minutes, no refresh token, for Hippo's MongoDB and object store APIs only (app_user)."""
+    app) for its own: 15 minutes, no refresh token, for Hippo's MongoDB and object store APIs only (app_user).
+    email: who signed in, so the app can decide what that person may do in it."""
     app = APPS.get(client_id)
-    if not app or not secrets.compare_digest(hashlib.sha256(client_secret.encode()).hexdigest(), app["secret_sha256"]):
+    digest = hashlib.sha256(client_secret.encode()).hexdigest()
+    if not app or not any(h.strip() and secrets.compare_digest(digest, h.strip().lower())
+                          for h in app["secret_sha256"].split(",")):
         return oauth_error("invalid_client", "Unknown app or wrong secret", 401)
     if not subject_token or subject_token_type != ACCESS_TOKEN:
         return oauth_error("invalid_request", f"Send subject_token, an access token ({ACCESS_TOKEN})")
     t = signed("app-access", subject_token, ACCESS_SECONDS)
-    if not t or t.get("a") != client_id or not switched_on(t["u"]):
+    user = t and t.get("a") == client_id and switched_on(t["u"])
+    if not user:
         return oauth_error("invalid_grant", "The token is wrong or expired, was not made for this app, or its person "
                                             "was switched off")
     return {"access_token": SIGN.dumps({"u": t["u"], "a": client_id}, salt="app"), "issued_token_type": ACCESS_TOKEN,
-            "token_type": "Bearer", "expires_in": APP_SECONDS, "scope": client_id}
+            "token_type": "Bearer", "expires_in": APP_SECONDS, "scope": client_id, "email": user["email"]}
 
 
 def switched_on(uid):
     with tx() as conn:
-        return conn.execute("SELECT 1 FROM users WHERE id = %s AND active AND NOT is_system", (uid,)).fetchone()
+        return conn.execute("SELECT email FROM users WHERE id = %s AND active AND NOT is_system", (uid,)).fetchone()
 
 
 CONSENT = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
